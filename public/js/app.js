@@ -1,0 +1,103 @@
+// App shell and router. Hash routes:  #/  #/p/:project  #/p/:project/c/:chat  #/archive  #/admin
+import { api } from './api.js';
+import { clear, formModal, h, icon, toast, fill } from './ui.js';
+import { renderForcePassword, renderLogin } from './views/login.js';
+import { projectsView } from './views/projects.js';
+import { projectView } from './views/project.js';
+import { chatView } from './views/chat.js';
+import { archiveView } from './views/archive.js';
+import { adminView } from './views/admin.js';
+
+const root = document.getElementById('app');
+const state = { user: null, config: null };
+const ctx = { state, navigate: (hash) => { location.hash = hash; } };
+let viewToken = 0;
+
+async function boot() {
+  try {
+    const cfg = await api.config();
+    state.user = cfg.user;
+    state.config = cfg;
+  } catch {
+    state.user = null;
+  }
+  window.addEventListener('hashchange', render);
+  window.addEventListener('sds:signed-out', () => { state.user = null; render(); });
+  window.addEventListener('sds:password-change', render);
+  render();
+}
+
+async function afterSignIn(user) {
+  state.user = user;
+  try {
+    state.config = await api.config();
+  } catch {
+    /* password change may still be pending */
+  }
+  location.hash = '#/';
+  render();
+}
+
+async function signOut() {
+  await api.logout().catch(() => {});
+  state.user = null;
+  location.hash = '#/';
+  render();
+}
+
+function changePasswordDialog() {
+  formModal({
+    title: 'Change password', submitLabel: 'Change password',
+    fields: [
+      { name: 'current', label: 'Current password', type: 'password' },
+      { name: 'next', label: 'New password', type: 'password', help: 'At least 8 characters.' },
+    ],
+    onSubmit: async (v) => {
+      await api.changePassword(v.current, v.next);
+      toast('Password changed.', 'good');
+    },
+  });
+}
+
+function shell(active) {
+  const link = (href, label, iconName, key) => h('a', { href, class: active === key ? 'active' : '' }, icon(iconName, 15), label);
+  const content = h('main', { id: 'view' });
+  fill(root, 
+    h('header', { class: 'topbar' },
+      h('a', { class: 'brand', href: '#/' }, icon('bolt', 20), 'Spec Deep Search'),
+      h('nav', { class: 'nav' },
+        link('#/', 'Projects', 'folder', 'projects'),
+        link('#/archive', 'Archive', 'archive', 'archive'),
+        state.user.role === 'admin' ? link('#/admin', 'Admin', 'users', 'admin') : null),
+      h('div', { class: 'spacer' }),
+      h('button', { class: 'btn small ghost', type: 'button', onclick: changePasswordDialog, title: 'Change password' }, icon('lock', 14), state.user.displayName),
+      h('button', { class: 'btn small', type: 'button', onclick: signOut }, 'Sign out')),
+    content);
+  return content;
+}
+
+async function render() {
+  const token = ++viewToken;
+  if (!state.user) return renderLogin(root, afterSignIn);
+  if (state.user.mustChange) {
+    return renderForcePassword(root, state.user, (u) => { state.user = u; location.hash = '#/'; render(); }, signOut);
+  }
+  if (!state.config) {
+    try { state.config = await api.config(); } catch { /* shown by views */ }
+  }
+
+  const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
+  let view;
+  let active = 'projects';
+  if (parts[0] === 'archive') { view = (el) => archiveView(el, ctx); active = 'archive'; }
+  else if (parts[0] === 'admin' && state.user.role === 'admin') { view = (el) => adminView(el, ctx); active = 'admin'; }
+  else if (parts[0] === 'p' && parts[1] && parts[2] === 'c' && parts[3]) view = (el) => chatView(el, ctx, parts[1], parts[3]);
+  else if (parts[0] === 'p' && parts[1]) view = (el) => projectView(el, ctx, parts[1]);
+  else view = (el) => projectsView(el, ctx);
+
+  const content = shell(active);
+  if (token !== viewToken) return;
+  await view(content);
+}
+
+boot();
