@@ -1,5 +1,5 @@
 // App shell and router. Hash routes:
-//   #/  #/archive  #/history  #/admin
+//   #/  #/archive  #/library  #/library/:id  #/history  #/admin
 //   #/p/:project (chat)  #/p/:project/c/:chat  #/p/:project/setup  #/p/:project/rfi  #/p/:project/submittals
 import { api } from './api.js';
 import { clear, formModal, h, icon, toast, fill } from './ui.js';
@@ -10,6 +10,7 @@ import { rfiView } from './views/rfi.js';
 import { submittalsView } from './views/submittals.js';
 import { chatView } from './views/chat.js';
 import { archiveView } from './views/archive.js';
+import { libraryView, needsAttention, standardView } from './views/library.js';
 import { historyView } from './views/history.js';
 import { adminView } from './views/admin.js';
 
@@ -29,6 +30,7 @@ async function boot() {
   window.addEventListener('hashchange', render);
   window.addEventListener('sds:signed-out', () => { state.user = null; render(); });
   window.addEventListener('sds:password-change', render);
+  window.addEventListener('sds:library-changed', refreshLibraryDot);
   render();
 }
 
@@ -73,6 +75,7 @@ function shell(active) {
       h('nav', { class: 'nav' },
         link('#/', 'Projects', 'folder', 'projects'),
         link('#/archive', 'Archive', 'archive', 'archive'),
+        link('#/library', 'Library', 'layers', 'library'),
         link('#/history', 'History', 'clock', 'history'),
         state.user.role === 'admin' ? link('#/admin', 'Admin', 'users', 'admin') : null),
       h('div', { class: 'spacer' }),
@@ -96,6 +99,8 @@ async function render() {
   let view;
   let active = 'projects';
   if (parts[0] === 'archive') { view = (el) => archiveView(el, ctx); active = 'archive'; }
+  else if (parts[0] === 'library' && parts[1]) { view = (el) => standardView(el, ctx, parts[1]); active = 'library'; }
+  else if (parts[0] === 'library') { view = (el) => libraryView(el, ctx); active = 'library'; }
   else if (parts[0] === 'history') { view = (el) => historyView(el, ctx); active = 'history'; }
   else if (parts[0] === 'admin' && state.user.role === 'admin') { view = (el) => adminView(el, ctx); active = 'admin'; }
   else if (parts[0] === 'p' && parts[1] && parts[2] === 'c' && parts[3]) view = (el) => chatView(el, ctx, parts[1], parts[3]);
@@ -107,7 +112,19 @@ async function render() {
 
   const content = shell(active);
   if (token !== viewToken) return;
+  refreshLibraryDot();
   await view(content);
+}
+
+// A dot on the Library link when a standard has an update alert or its check is due.
+async function refreshLibraryDot() {
+  try {
+    const { standards } = await api.library();
+    const link = document.querySelector('.nav a[href="#/library"]');
+    if (!link) return;
+    link.querySelector('.nav-dot')?.remove();
+    if (needsAttention(standards)) link.append(h('span', { class: 'nav-dot', title: 'A standard needs attention', 'aria-label': 'needs attention' }));
+  } catch { /* the link works without it */ }
 }
 
 boot();

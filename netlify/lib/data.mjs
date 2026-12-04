@@ -6,6 +6,8 @@
 //   sds-files     <docId>/<n> -> original file, split into parts
 //   sds-chats     c/<id> -> full chat     m/<projectId>/<id> -> chat summary
 //   sds-auth      fail/<username> -> login throttle
+//   sds-library   s/<id> -> standard (with its dated revisions)   snap/<id>, latest/<id> -> update-check snapshots
+//   sds-docs      a/<oldDocId> -> newDocId   (a removed duplicate keeps resolving, so old citations still open)
 import { openStore } from './store.mjs';
 import { pool } from './http.mjs';
 
@@ -16,6 +18,7 @@ const index = () => openStore('sds-index');
 const files = () => openStore('sds-files');
 const chats = () => openStore('sds-chats');
 const authStore = () => openStore('sds-auth');
+const library = () => openStore('sds-library');
 
 async function getAll(store, prefix, limit = 12) {
   const keys = await store.keys(prefix);
@@ -65,19 +68,37 @@ export async function deleteProjectCascade(project) {
 }
 
 // ---- documents ----------------------------------------------------------------
-export const getDoc = (id) => docs().getJSON(`d/${id}`);
+export async function getDoc(id) {
+  const d = await docs().getJSON(`d/${id}`);
+  if (d) return d;
+  const to = await docs().getJSON(`a/${id}`); // a duplicate that was merged into another document
+  return to ? docs().getJSON(`d/${to}`) : null;
+}
 export const saveDoc = (d) => docs().setJSON(`d/${d.id}`, d);
+export const setDocAlias = (oldId, newId) => docs().setJSON(`a/${oldId}`, newId);
+export async function listDocAliases() {
+  const s = docs();
+  const keys = await s.keys('a/');
+  const out = {};
+  await pool(keys, 12, async (k) => { out[k.slice(2)] = await s.getJSON(k); });
+  return out;
+}
 
 // Every document has a kind:
 //   "project"   the job's own contract specifications
 //   "other"     reference material (owner design standards, company guidelines, ...)
 //   "submittal" the contractor's own submittal package, kept for pre-review. Submittals are NOT specs:
 //               they stay out of spec searches and the company archive.
+//   "contract"  the project's contract documents. Private to the project like submittals (never in the
+//               company archive), but this project's chats read them alongside the specs.
 // Documents saved before this field existed count as project specs.
-export const DOC_KINDS = ['project', 'other', 'submittal'];
+// Documents that belong to the Library (a company standard such as Yale's) have projectId LIBRARY_ID.
+export const DOC_KINDS = ['project', 'other', 'submittal', 'contract'];
+export const LIBRARY_ID = 'library';
 export const kindOf = (d) => (d && DOC_KINDS.includes(d.kind) ? d.kind : 'project');
 export const normalizeKind = (k) => (DOC_KINDS.includes(k) ? k : 'project');
-export const isSpec = (d) => kindOf(d) !== 'submittal';
+export const isSpec = (d) => ['project', 'other'].includes(kindOf(d));
+export const isPrivateKind = (k) => k === 'submittal' || k === 'contract';
 
 export async function listDocs({ projectId = null, readyOnly = false, kind = null, specsOnly = false } = {}) {
   let all = await getAll(docs(), 'd/');
@@ -166,3 +187,17 @@ export async function deleteChat(id, projectId) {
   await chats().delete(`c/${id}`);
   await chats().delete(`m/${projectId}/${id}`);
 }
+
+// ---- library: company standards with dated revisions ---------------------------------
+export const getStandard = (id) => library().getJSON(`s/${id}`);
+export const listStandards = async () => (await getAll(library(), 's/')).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+export const saveStandard = (st) => library().setJSON(`s/${st.id}`, st);
+/** Read-modify-write one standard without losing a concurrent change (fn gets the record, returns the new one). */
+export const updateStandard = (id, fn) => library().update(`s/${id}`, fn);
+export async function deleteStandard(st) {
+  await library().delete(`s/${st.id}`);
+  await library().delete(`snap/${st.id}`);
+  await library().delete(`latest/${st.id}`);
+}
+export const getSnapshot = (id, which = 'snap') => library().getJSON(`${which}/${id}`);
+export const setSnapshot = (id, snap, which = 'snap') => library().setJSON(`${which}/${id}`, snap);

@@ -154,14 +154,36 @@ function splitPlainText(text) {
   return pages.map((t, i) => ({ p: i + 1, text: t.trim() }));
 }
 
+/** SHA-256 of the file's bytes (hex), so the server can tell that this exact file is already stored. '' if the browser cannot. */
+async function fileHashOf(file) {
+  try {
+    const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Process and upload one file. onStatus({ phase, label, done, total }) drives the progress UI.
- * Resolves with the finished document; on failure the half-made document is removed.
+ *   target: a project id, or { projectId } for a project, or { standardId, revisionId } for a Library revision
+ *   force:  store it even if the same file is already stored somewhere else
+ * Resolves with one of
+ *   { doc, replaced }          the finished document (replaced = older documents of this revision it took the place of)
+ *   { duplicate }              the same file/text is already stored (nothing was kept); duplicate says where
+ *   { reused, alreadyInRevision }  Library only: the bundle already held this file, so nothing new was stored
+ * On failure the half-made document is removed.
  */
-export async function ingestFile(file, projectId, { kind = 'project', onStatus = () => {}, signal } = {}) {
+export async function ingestFile(file, target, { kind = 'project', force = false, onStatus = () => {}, signal } = {}) {
+  const t = typeof target === 'string' ? { projectId: target } : target;
   const ext = (file.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
-  onStatus({ phase: 'start', label: 'Starting…' });
-  const { doc, partSize } = await api.createDoc(projectId, { filename: file.name, size: file.size, kind });
+  onStatus({ phase: 'start', label: 'Checking for an existing copy…' });
+  const fileHash = await fileHashOf(file);
+  const body = { filename: file.name, size: file.size, kind, fileHash, ...(force ? { force: true } : {}) };
+  const created = t.revisionId ? await api.createLibraryDoc(t.standardId, t.revisionId, body) : await api.createDoc(t.projectId, body);
+  if (created.duplicate) return { duplicate: created.duplicate };
+  if (created.reused) return { reused: created.reused, alreadyInRevision: created.alreadyInRevision };
+  const { doc, partSize } = created;
 
   try {
     // Start sending the original right away; text extraction happens while it uploads.
@@ -221,9 +243,14 @@ export async function ingestFile(file, projectId, { kind = 'project', onStatus =
     await sendPages(doc.id, pages, signal);
     const parts = await uploading;
     onStatus({ phase: 'index', label: 'Building search index', done: 0, total: 1 });
-    const { doc: finished } = await retry(() => api.finalizeDoc(doc.id, { parts, pageCount, ocrPages: ocrCount }), 2);
+    const fin = await retry(() => api.finalizeDoc(doc.id, { parts, pageCount, ocrPages: ocrCount, ...(force ? { force: true } : {}) }), 2);
+    if (fin.duplicate) {
+      api.deleteDoc(doc.id).catch(() => {});
+      return { duplicate: fin.duplicate };
+    }
+    if (fin.reused) return { reused: fin.reused, replaced: fin.replaced };
     onStatus({ phase: 'done', label: 'Ready', done: 1, total: 1 });
-    return finished;
+    return { doc: fin.doc, replaced: fin.replaced || [] };
   } catch (e) {
     api.deleteDoc(doc.id).catch(() => {});
     throw e;

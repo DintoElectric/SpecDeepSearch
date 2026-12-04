@@ -5,11 +5,15 @@ import {
 } from '../lib/auth.mjs';
 import { CHAT_MODELS, defaultChatModel, ocrImage, ocrModel } from '../lib/claude.mjs';
 import {
-  canAccessProject, clearFailures, clearTempPages, countParts, deleteChat, deleteDoc, deleteProjectCascade,
-  deleteUser, isSpec, kindOf, normalizeKind, getChat, getDoc, getFailures, getPart, getProject, getUser, getUserByName, listChats, listDocs,
-  listProjects, listUsers, loadBundles, loadIndex, putPart, putTempPages, saveChat, saveDoc, saveIndex,
-  saveProject, saveUser, setFailures, takeTempPages, userCount,
+  LIBRARY_ID, canAccessProject, clearFailures, clearTempPages, countParts, deleteChat, deleteDoc, deleteProjectCascade,
+  deleteUser, getStandard, isPrivateKind, isSpec, kindOf, normalizeKind, getChat, getDoc, getFailures, getPart, getProject, getUser,
+  getUserByName, listChats, listDocs, listProjects, listStandards, listUsers, loadBundles, loadIndex, putPart, putTempPages, saveChat,
+  saveDoc, saveIndex, saveProject, saveUser, setFailures, takeTempPages, userCount,
 } from '../lib/data.mjs';
+import {
+  cleanTitle, contentHashOf, describeDoc, findDuplicate, guessSection, parseDocDate, pinsOf, placeInRevision, pruneOrphans, revisionLabel,
+} from '../lib/library.mjs';
+import { dateField, docBrief, registerLibraryRoutes } from '../lib/library-routes.mjs';
 import { advanceTurn, MODES } from '../lib/agent.mjs';
 import { emit, feedConfigured, flushFeed, getFeedStatus, makeEvent, sendBatch } from '../lib/feed.mjs';
 import {
@@ -90,12 +94,12 @@ async function requireDoc(id) {
   return doc;
 }
 
-// Specs are readable by every signed-in user (that is the company archive). Submittals are not specs:
-// only people who can open the project may read them.
+// Specs are readable by every signed-in user (that is the company archive). Submittals and contract
+// documents are private to their project: only people who can open the project may read them.
 async function requireReadableDoc(user, id) {
   const doc = await requireDoc(id);
-  if (kindOf(doc) === 'submittal' && !canAccessProject(user, await getProject(doc.projectId))) {
-    throw new HttpError(403, 'You do not have access to this submittal.');
+  if (isPrivateKind(kindOf(doc)) && !canAccessProject(user, await getProject(doc.projectId))) {
+    throw new HttpError(403, `You do not have access to this ${kindOf(doc) === 'contract' ? 'contract document' : 'submittal'}.`);
   }
   return doc;
 }
@@ -103,15 +107,25 @@ async function requireReadableDoc(user, id) {
 const docMeta = (d, projectName = '') => ({
   id: d.id, title: d.title, section: d.section, kind: kindOf(d), filename: d.filename, pages: d.pages, ocrPages: d.ocrPages || 0,
   projectId: d.projectId, projectName, ownerName: d.ownerName, createdAt: d.createdAt, updatedAt: d.indexedAt || d.createdAt,
+  ...(d.standardId ? { standardId: d.standardId } : {}), ...(d.docDate ? { docDate: d.docDate } : {}),
 });
 
-function guessSection(base) {
-  const m = base.match(/^\s*(\d{2})[\s._-]*(\d{2})[\s._-]*(\d{2})(?!\d)/);
-  return m ? `${m[1]} ${m[2]} ${m[3]}` : '';
-}
-
-function cleanTitle(base) {
-  return clean(base.replace(/_/g, ' ').replace(/\s+\d{2}\s\d{2}\s\d{2}$/, '').replace(/\s+\d{8}(\s+(final|new))*$/i, ''), 160) || 'Untitled';
+/** Validate an upload request and build the (still empty) document record. */
+function makeUploadDoc(user, b, { projectId, kind, extra = {} }) {
+  const filename = clean(b.filename, 200);
+  const ext = (filename.match(/\.[^.]+$/) || [''])[0].toLowerCase();
+  if (!ALLOWED_EXT.includes(ext)) throw new HttpError(400, 'Only PDF, TXT, MD and CSV files can be uploaded.');
+  const size = Number(b.size) || 0;
+  if (size <= 0 || size > MAX_FILE_BYTES) throw new HttpError(400, `Files must be smaller than ${Math.round(MAX_FILE_BYTES / 1048576)} MB.`);
+  const base = filename.replace(/\.[^.]+$/, '');
+  return {
+    id: newId(), projectId, ownerId: user.id, ownerName: user.displayName,
+    filename, ext, title: cleanTitle(base), section: guessSection(base), size,
+    kind, docDate: parseDocDate(filename),
+    ...(/^[0-9a-f]{64}$/.test(String(b.fileHash || '')) ? { fileHash: b.fileHash } : {}),
+    pages: 0, parts: 0, ocrPages: 0, status: 'uploading', createdAt: Date.now(),
+    ...extra,
+  };
 }
 
 const chatForClient = (chat) => {
@@ -272,6 +286,7 @@ route('POST', '/api/projects', async ({ req, user }) => {
   if (!name) throw new HttpError(400, 'Give the project a name.');
   const project = {
     id: newId(), name, description: clean(b.description, 400), shared: b.shared === true,
+    bidDate: dateField(b.bidDate), awardDate: dateField(b.awardDate), standards: [],
     ownerId: user.id, ownerName: user.displayName, createdAt: Date.now(), updatedAt: Date.now(),
   };
   await saveProject(project);
@@ -281,7 +296,10 @@ route('POST', '/api/projects', async ({ req, user }) => {
 route('GET', '/api/projects/:id', async ({ user, params }) => {
   const project = await requireProject(user, params.id);
   const [documents, chats] = await Promise.all([listDocs({ projectId: project.id }), listChats(project.id)]);
-  return { project, documents: documents.map((d) => ({ ...d, kind: kindOf(d), enabled: d.enabled !== false })), chats };
+  return {
+    project, chats, standards: await pinsOf(project),
+    documents: documents.map((d) => ({ ...d, kind: kindOf(d), enabled: d.enabled !== false })),
+  };
 });
 
 route('PATCH', '/api/projects/:id', async ({ req, user, params }) => {
@@ -290,6 +308,8 @@ route('PATCH', '/api/projects/:id', async ({ req, user, params }) => {
   if (b.name !== undefined) project.name = clean(b.name, 80) || project.name;
   if (b.description !== undefined) project.description = clean(b.description, 400);
   if (b.shared !== undefined) project.shared = b.shared === true;
+  if (b.bidDate !== undefined) project.bidDate = dateField(b.bidDate);
+  if (b.awardDate !== undefined) project.awardDate = dateField(b.awardDate);
   project.updatedAt = Date.now();
   await saveProject(project);
   return { project };
@@ -306,18 +326,13 @@ route('DELETE', '/api/projects/:id', async ({ user, params }) => {
 route('POST', '/api/projects/:id/documents', async ({ req, user, params }) => {
   const project = await requireProject(user, params.id);
   const b = await readJson(req, 20_000);
-  const filename = clean(b.filename, 200);
-  const ext = (filename.match(/\.[^.]+$/) || [''])[0].toLowerCase();
-  if (!ALLOWED_EXT.includes(ext)) throw new HttpError(400, 'Only PDF, TXT, MD and CSV files can be uploaded.');
-  const size = Number(b.size) || 0;
-  if (size <= 0 || size > MAX_FILE_BYTES) throw new HttpError(400, `Files must be smaller than ${Math.round(MAX_FILE_BYTES / 1048576)} MB.`);
-  const base = filename.replace(/\.[^.]+$/, '');
-  const doc = {
-    id: newId(), projectId: project.id, ownerId: user.id, ownerName: user.displayName,
-    filename, ext, title: cleanTitle(base), section: guessSection(base), size,
-    kind: normalizeKind(b.kind),
-    pages: 0, parts: 0, ocrPages: 0, status: 'uploading', createdAt: Date.now(),
-  };
+  const kind = normalizeKind(b.kind);
+  // The same file is never stored twice: say where it already is (the browser offers "add anyway" for another job's copy).
+  if (b.force !== true) {
+    const twin = await findDuplicate({ fileHash: b.fileHash, kind, projectId: project.id });
+    if (twin) return { duplicate: await describeDoc(twin, project.id) };
+  }
+  const doc = makeUploadDoc(user, b, { projectId: project.id, kind });
   await saveDoc(doc);
   project.updatedAt = Date.now();
   await saveProject(project);
@@ -369,15 +384,41 @@ route('POST', '/api/documents/:id/finalize', async ({ req, user, params }) => {
   doc.pages = Math.max(Number(b.pageCount) || 0, ...built.pages.map((p) => p.p));
   doc.parts = parts;
   doc.ocrPages = Number(b.ocrPages) || built.pages.filter((p) => p.ocr).length;
+  doc.contentHash = contentHashOf(built.pages);
   doc.status = 'ready';
   doc.indexedAt = Date.now();
   doc.indexVersion = built.v;
+
+  const inLibrary = doc.projectId === LIBRARY_ID && doc.standardId;
+  // Same words as a document already stored (the file bytes may differ, e.g. a re-saved PDF).
+  if (b.force !== true) {
+    const twin = await findDuplicate({ contentHash: doc.contentHash, kind: kindOf(doc), projectId: doc.projectId, standardId: inLibrary ? doc.standardId : null, selfId: doc.id });
+    if (twin && inLibrary) {
+      const replaced = await placeInRevision(doc.standardId, doc.targetRevisionId, twin);
+      await clearTempPages(keys);
+      await deleteDoc(doc);
+      await pruneOrphans(doc.standardId);
+      return { reused: docBrief(twin), replaced: replaced.length };
+    }
+    if (twin) return { duplicate: await describeDoc(twin, doc.projectId), doc: { id: doc.id } };
+  }
+
   await saveIndex(doc, built);
-  await saveDoc(doc);
   await clearTempPages(keys);
+  let replaced = [];
+  if (inLibrary) {
+    const targetRev = doc.targetRevisionId;
+    delete doc.targetRevisionId;
+    await saveDoc(doc);
+    const ids = await placeInRevision(doc.standardId, targetRev, doc);
+    replaced = (await Promise.all(ids.map((id) => getDoc(id)))).filter(Boolean).map(docBrief);
+    await pruneOrphans(doc.standardId);
+  } else {
+    await saveDoc(doc);
+  }
   const proj = await getProject(doc.projectId);
   emit([makeEvent('document.created', docMeta(doc, proj?.name || ''), { actor: user, project: proj })]);
-  return { doc };
+  return { doc, replaced };
 });
 
 route('POST', '/api/ocr', async ({ req }) => {
@@ -391,7 +432,8 @@ route('POST', '/api/ocr', async ({ req }) => {
 route('GET', '/api/documents/:id', async ({ user, params }) => {
   const doc = await requireReadableDoc(user, params.id);
   const project = await getProject(doc.projectId);
-  return { doc: { ...doc, projectName: project?.name || '' } };
+  const lib = doc.standardId ? (await libraryLabels()).get(doc.id) : null;
+  return { doc: { ...doc, projectName: lib?.label || project?.name || '', standardId: doc.standardId || undefined, revisions: lib?.revisions } };
 });
 
 route('GET', '/api/documents/:id/pages/:p', async ({ user, params }) => {
@@ -401,9 +443,10 @@ route('GET', '/api/documents/:id/pages/:p', async ({ user, params }) => {
   const p = Number(params.p);
   const page = ix?.pages.find((x) => x.p === p);
   const project = await getProject(doc.projectId);
+  const lib = doc.standardId ? (await libraryLabels()).get(doc.id) : null;
   return {
     p, total: doc.pages, text: page?.text || '', ocr: !!page?.ocr,
-    doc: { id: doc.id, title: doc.title, section: doc.section, kind: kindOf(doc), filename: doc.filename, parts: doc.parts, ext: doc.ext, projectName: project?.name || '' },
+    doc: { id: doc.id, title: doc.title, section: doc.section, kind: kindOf(doc), filename: doc.filename, parts: doc.parts, ext: doc.ext, projectName: lib?.label || project?.name || '' },
   };
 });
 
@@ -450,6 +493,7 @@ route('PATCH', '/api/projects/:id/documents', async ({ req, user, params }) => {
 
 route('DELETE', '/api/documents/:id', async ({ user, params }) => {
   const doc = await requireDoc(params.id);
+  if (doc.standardId && doc.status === 'ready') throw new HttpError(409, 'This file belongs to a Library standard. Remove it from the revision on the Library page.');
   const project = await getProject(doc.projectId);
   if (!(user.role === 'admin' || doc.ownerId === user.id || project?.ownerId === user.id)) throw new HttpError(403, 'You cannot delete this document.');
   await deleteDoc(doc);
@@ -457,14 +501,57 @@ route('DELETE', '/api/documents/:id', async ({ user, params }) => {
 });
 
 // ---- archive (every ready document, whatever project it lives in) ---------------------
+// For documents that live in the Library: which standard and revisions they belong to.
+async function libraryLabels() {
+  const out = new Map();
+  for (const std of await listStandards()) {
+    for (const rev of std.revisions) {
+      for (const id of rev.docIds) {
+        const cur = out.get(id) || { standardId: std.id, standardName: std.name, label: `Library: ${std.name}`, revisions: [] };
+        cur.revisions.push({ id: rev.id, date: rev.date, label: revisionLabel(rev) });
+        out.set(id, cur);
+      }
+    }
+  }
+  for (const v of out.values()) v.revisions.sort((a, z) => a.date.localeCompare(z.date));
+  return out;
+}
+
+/**
+ * Documents with exactly the same words are shown once in archive searches (the Library copy first, then the oldest).
+ * Returns the documents to search and, for each kept one, where its other copies are.
+ */
+function collapseTwins(docs) {
+  const rank = (d) => (d.projectId === LIBRARY_ID ? 0 : 1e15) + (d.createdAt || 0);
+  const best = new Map();
+  for (const d of docs) {
+    if (!d.contentHash) continue;
+    const cur = best.get(d.contentHash);
+    if (!cur || rank(d) < rank(cur)) best.set(d.contentHash, d);
+  }
+  const twins = new Map();
+  for (const d of docs) {
+    const rep = d.contentHash ? best.get(d.contentHash) : null;
+    if (rep && rep !== d) twins.set(rep.id, [...(twins.get(rep.id) || []), d]);
+  }
+  return { kept: docs.filter((d) => !d.contentHash || best.get(d.contentHash) === d), twins, best };
+}
+
 route('GET', '/api/archive/documents', async () => {
-  const [docs, projects] = await Promise.all([listDocs({ readyOnly: true, specsOnly: true }), listProjects()]);
+  const [docs, projects, lib] = await Promise.all([listDocs({ readyOnly: true, specsOnly: true }), listProjects(), libraryLabels()]);
   const names = new Map(projects.map((p) => [p.id, p.name]));
+  const { twins } = collapseTwins(docs);
+  const whereOf = (d) => lib.get(d.id)?.label || names.get(d.projectId) || 'Removed project';
   return {
-    documents: docs.map((d) => ({
-      id: d.id, title: d.title, section: d.section, filename: d.filename, pages: d.pages, ocrPages: d.ocrPages, kind: kindOf(d),
-      projectId: d.projectId, projectName: names.get(d.projectId) || '', ownerName: d.ownerName, createdAt: d.createdAt,
-    })),
+    documents: docs.map((d) => {
+      const l = lib.get(d.id);
+      return {
+        ...(twins.has(d.id) ? { alsoIn: [...new Set(twins.get(d.id).map(whereOf))] } : {}),
+        id: d.id, title: d.title, section: d.section, filename: d.filename, pages: d.pages, ocrPages: d.ocrPages, kind: kindOf(d),
+        projectId: d.projectId, projectName: l ? l.label : names.get(d.projectId) || '', ownerName: d.ownerName, createdAt: d.createdAt,
+        docDate: d.docDate || '', ...(l ? { standardId: l.standardId, standardName: l.standardName, revisions: l.revisions } : {}),
+      };
+    }),
   };
 });
 
@@ -475,17 +562,26 @@ route('GET', '/api/archive/search', async ({ url }) => {
   const projectFilter = url.searchParams.get('project');
   const kindParam = url.searchParams.get('kind');
   const kindFilter = kindParam === 'project' || kindParam === 'other' ? kindParam : null;
-  const [docs, projects] = await Promise.all([listDocs({ readyOnly: true, specsOnly: true, projectId: projectFilter || null, kind: kindFilter }), listProjects()]);
+  const [docs, projects, lib] = await Promise.all([
+    listDocs({ readyOnly: true, specsOnly: true, projectId: projectFilter || null, kind: kindFilter }), listProjects(), libraryLabels(),
+  ]);
   const names = new Map(projects.map((p) => [p.id, p.name]));
-  const bundles = await loadBundles(docs);
+  // the same file stored in several places is searched once (unless the search is limited to one project)
+  const { kept, twins } = projectFilter ? { kept: docs, twins: new Map() } : collapseTwins(docs);
+  const whereOf = (d) => lib.get(d.id)?.label || names.get(d.projectId) || 'Removed project';
+  const bundles = await loadBundles(kept);
   const hits = searchBundles(bundles, q, { k: limit });
   return {
-    searched: docs.length,
-    results: hits.map((h) => ({
-      docId: h.doc.id, title: h.doc.title, section: h.doc.section, projectId: h.doc.projectId, kind: kindOf(h.doc),
-      projectName: names.get(h.doc.projectId) || '', page: h.p, score: Math.round(h.score * 100) / 100,
-      snippet: excerpt(h.text, q, 420),
-    })),
+    searched: kept.length,
+    results: hits.map((h) => {
+      const l = lib.get(h.doc.id);
+      return {
+        ...(twins.has(h.doc.id) ? { alsoIn: [...new Set(twins.get(h.doc.id).map(whereOf))] } : {}),
+        docId: h.doc.id, title: h.doc.title, section: h.doc.section, projectId: h.doc.projectId, kind: kindOf(h.doc),
+        projectName: l ? l.label : names.get(h.doc.projectId) || '', page: h.p, score: Math.round(h.score * 100) / 100,
+        snippet: excerpt(h.text, q, 420), ...(l ? { revisionDates: l.revisions.map((r) => r.date) } : {}),
+      };
+    }),
   };
 });
 
@@ -566,6 +662,9 @@ route('POST', '/api/chats/:id/turn', async ({ req, user, params }) => {
   const result = await advanceTurn(chat, { text });
   return { ...result, chat: { id: chat.id, title: chat.title } };
 });
+
+// ---- library (company standards with dated revisions) and pinned standards -----------------------
+registerLibraryRoutes({ route, readJson, clean, requireProject, makeUploadDoc, partSize: PART_SIZE });
 
 // ---- history (company-wide log of questions, reviews and RFIs) ---------------------------------
 const statusParam = (v) => (v && OUTCOME_STATUSES.includes(v) ? v : null);

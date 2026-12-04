@@ -1,4 +1,5 @@
 import { api } from '../api.js';
+import { cleanupCard } from './cleanup.js';
 import { clear, confirmDialog, errorBox, fmtDate, formModal, h, icon, spinner, timeAgo, toast, fill } from '../ui.js';
 
 export async function adminView(el, ctx) {
@@ -156,6 +157,7 @@ export async function adminView(el, ctx) {
         h('button', { class: 'btn small', type: 'button', onclick: reindex }, 'Rebuild search index'),
         reindexStatus),
       h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Use after an update that changes how search works. It re-reads the stored page text; no files are re-uploaded.')),
+    cleanupCard(),
     h('section', { class: 'card', style: 'margin-top:1.1rem' },
       h('div', { class: 'card-head' }, h('h2', {}, 'Dinto Technologies Hub feed')),
       hubBody),

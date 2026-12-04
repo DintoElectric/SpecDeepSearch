@@ -5,10 +5,11 @@
 //
 // A chat has a mode:  chat (default) | submittal_review | rfi | conflict_scan
 import { callClaude, CHAT_MODELS, chatEffort, defaultChatModel } from './claude.mjs';
-import { getDoc, getProject, isSpec, kindOf, listDocs, listProjects, loadBundles, loadIndex, saveChat } from './data.mjs';
+import { getDoc, getProject, isSpec, kindOf, listDocs, listProjects, listStandards, loadBundles, loadIndex, saveChat } from './data.mjs';
+import { findRevision, revisionLabel, sortedRevisions } from './library.mjs';
 import { addEntry, HISTORY_TYPES, makeEntry, searchHistory, STATUS_LABEL, TYPE_LABEL } from './history.mjs';
 import { excerpt, searchBundles } from './search.mjs';
-import { newId } from './http.mjs';
+import { newId, pool } from './http.mjs';
 
 export const MODES = ['chat', 'submittal_review', 'rfi', 'conflict_scan'];
 const ROUNDS_BY_MODE = { chat: 8, rfi: 8, submittal_review: 14, conflict_scan: 14 }; // Claude calls per turn
@@ -23,8 +24,17 @@ const SYSTEM = `You are Spec Deep Search, a research assistant for an electrical
 How to work
 - Always search before answering. Plan several queries: product or category terms, CSI section numbers, synonyms (for example "pull box" / "junction box", "gauge" / "thickness"), and the exact values you expect to find.
 - Use read_pages when a hit is relevant but cut off, or when you need a whole table, list or PART (for example "PART 2 - PRODUCTS").
-- Documents come in two kinds. PROJECT SPEC = the specifications for the job itself (what the contractor must build to). OTHER SPEC = reference material uploaded alongside it, such as an owner's design standards, company standards or guidelines. Every tool result labels each document with its kind. When asked what the project requires, answer from project specs and use other specs only as labeled reference. When asked about a standard, guideline or "other spec", answer from other specs. Never present an other spec as a project requirement or the reverse, and always say which kind each cited source is.
+- Documents come in three kinds. PROJECT SPEC = the specifications for the job itself (what the contractor must build to). OTHER SPEC = reference material such as an owner's design standards, company standards or guidelines. CONTRACT = the project's contract documents (agreement, general and supplementary conditions, exhibits, bid and award terms); they bind the contractor for this job. Every tool result labels each document with its kind. When asked what the project requires, answer from the project specs and the contract documents, and use other specs only as labeled reference. When asked about a standard, guideline or "other spec", answer from other specs. Never present an other spec as a project requirement or the reverse, and always say which kind each cited source is.
 - Search this project's documents first. When the company archive is enabled, documents from other projects can also be found; their results are labeled with the project name. Treat those as precedent or reference, not as requirements of this project, and say so.
+
+Contract documents
+- Before you tell the user that something is not required, or that the contractor does not have to provide it, also search the contract documents (kind "contract"). Contracts often require tools, equipment, procedures, submittals, safety measures, insurance or coordination that the specs never mention, and the team has been surprised by that before. When asked what the contract requires, search several topics (scope, tools and equipment, safety, schedule, payment, change orders, claims, order of precedence) and quote exactly.
+- If the contract and a spec differ, say so and look for the contract's order-of-precedence or conflict clause; quote it, and let the user and the design team decide.
+
+Standard revisions (which edition binds this job)
+- Owner standards (for example the Yale Design Standards) are re-issued over time. A job is bound to the revision that was in effect when it was awarded, unless the contract or a change order says otherwise. The "Project context" block lists which revision of each standard is attached to this project and why. Documents labeled "bound revision" are the ones that apply here.
+- Documents from the archive that belong to another revision of the same standard are labeled "NOT this project's revision". Use them only to compare. Never present them as requirements of this job.
+- When someone claims a newer revision applies ("the GC says we own the updated spec"): (1) say which revision this project is bound to and its date; (2) if the archive is enabled, search the newer revision and report what actually changed on that topic, quoting both; (3) search the contract documents for language about editions, such as "latest", "current", "as amended", "in effect at the time of bid" or "at the time of award", and quote it; (4) conclude with what the documents support and what to confirm, for example sending the GC the contract language or raising an RFI or change order. Do not decide it for the team.
 - For comparisons (other spec / owner standard vs. project spec, or two sections) search each side separately, using the kind filter, then report where they agree, conflict, or where one is silent. Say "not found" only after at least two differently worded searches.
 
 Conflicts and company history
@@ -47,7 +57,7 @@ Subject: ${subject ? `SUBMITTAL document id ${subject.id}, "${subject.title}"${s
 
 Procedure
 1. Learn what is actually being submitted: search_submittal for the product, manufacturer, model or catalog numbers, ratings, certifications and listings; read_pages for cut sheets and data tables. Start with the cover, summary and data sheets. You may call several tools in one step.
-2. Find the governing spec sections (the submittal title and section number are hints) with search_specs, once with kind "project" and once with kind "other". Read PART 1 (submittals, quality), PART 2 (products) and any testing or warranty requirements.
+2. Find the governing spec sections (the submittal title and section number are hints) with search_specs, once with kind "project" and once with kind "other"; also search kind "contract" for anything the contract adds or overrides (approved manufacturers, submittal procedure, substitutions). Read PART 1 (submittals, quality), PART 2 (products) and any testing or warranty requirements. Other specs from the Library are read at the revision this project is bound to.
 3. Build the requirement list from the project spec AND any other spec on the same topic. For each requirement decide: MEETS (cite spec page and submittal page), DOES NOT MEET, NOT SHOWN (the submittal does not give the information) or UNCLEAR.
 4. Conflicts: where the project spec and an other spec differ on the same item, mark it CONFLICT. Quote both values with citations, say which is stricter, and say whether the submittal meets each. Then call search_history for that topic and report any precedent.
 5. Check the package against the spec's own submittal requirements (product data, shop drawings, certifications, test reports, samples, warranty, O&M, coordination, required format) and flag what is missing.
@@ -66,7 +76,7 @@ Follow-up questions do not need that line.`;
     return `MODE: RFI ASSISTANT. The user describes an issue, or pastes a draft RFI. Produce a ready-to-send RFI, or pre-review their draft before it goes to the GC/CM.
 
 Procedure
-1. Search the project specs and the other specs for what the documents already say. If the documents already answer the question, say so plainly with citations: an RFI that the documents answer is usually rejected, so offer a short note instead.
+1. Search the project specs, the other specs and the contract documents (kind "contract") for what the documents already say. If the documents already answer the question, say so plainly with citations: an RFI that the documents answer is usually rejected, so offer a short note instead. If the contract answers it, cite the clause.
 2. If the project spec and an other spec differ, quote both with citations.
 3. Call search_history for earlier RFIs, submittal reviews and questions on the same topic. If it was answered before on another job, say what was asked and how it was answered, and use that to sharpen this RFI. Never claim it settles this job.
 
@@ -82,7 +92,7 @@ Finish the first full draft or review with one last line, valid JSON, nothing af
 
 Procedure
 1. list_documents with scope "project" and kind "other", then kind "project", to see what exists. Pair documents by CSI section number or topic. If the user gave a focus, limit the scan to it.
-2. For each pairing, search both sides for the same topics: devices and models, ratings, performance and resolution, brand requirements, installation methods, testing and acceptance, thresholds and criteria (for example coordination study criteria), emergency power routing, access control and video surveillance, contract stipulations, submittal requirements. Prioritize what drives cost or rejection.
+2. Also search the contract documents for requirements the specs do not repeat or that override them (tools and equipment, procedures, submittals, safety), and report any that conflict with a spec. For each pairing, search both sides for the same topics: devices and models, ratings, performance and resolution, brand requirements, installation methods, testing and acceptance, thresholds and criteria (for example coordination study criteria), emergency power routing, access control and video surveillance, contract stipulations, submittal requirements. Prioritize what drives cost or rejection.
 3. Report only real discrepancies you have quoted from BOTH sides, plus items an other spec requires that the project spec is silent on (label those "project spec silent"). Do not guess.
 4. For each one, call search_history and attach precedent when there is some.
 5. Your rounds are limited. Say which pairings you covered and which remain, so the user can run another scan with a narrower focus.
@@ -105,7 +115,7 @@ const TOOLS = [
         query: { type: 'string', description: 'Search words, e.g. "pull box steel gauge" or "voltage drop feeders branch circuits".' },
         section: { type: 'string', description: 'Optional CSI section filter such as "26 05 33"; limits results to documents whose title or section matches.' },
         scope: { type: 'string', enum: ['project', 'all'], description: '"project" = this project only. "all" = also the company archive (only if enabled for this chat). Default "all" when the archive is enabled.' },
-        kind: { type: 'string', enum: ['project', 'other', 'any'], description: '"project" = project specs only, "other" = other specs (owner standards, guidelines, reference) only, "any" = both (default).' },
+        kind: { type: 'string', enum: ['project', 'other', 'contract', 'any'], description: '"project" = project specs only, "other" = other specs (owner standards, guidelines, reference) only, "contract" = this project\'s contract documents only, "any" = all of them (default).' },
         limit: { type: 'integer', description: 'Number of passages to return (1-15, default 8).' },
       },
       required: ['query'],
@@ -132,7 +142,7 @@ const TOOLS = [
       properties: {
         filter: { type: 'string', description: 'Optional words to filter by title, section or project name.' },
         scope: { type: 'string', enum: ['project', 'all'] },
-        kind: { type: 'string', enum: ['project', 'other', 'any'], description: 'Limit to project specs or other specs. Default "any".' },
+        kind: { type: 'string', enum: ['project', 'other', 'contract', 'any'], description: 'Limit to project specs, other specs or contract documents. Default "any".' },
       },
     },
   },
@@ -169,24 +179,84 @@ const toolsFor = (chat) => (chat.mode === 'submittal_review' ? [...TOOLS, SUBMIT
 
 const digits = (s) => String(s || '').replace(/\D/g, '');
 
-// A project's own specs can be switched off on its Project setup page (doc.enabled === false).
-// Switched-off specs are ignored by this project's chats, RFIs, reviews and scans, but stay in the
-// company archive, so other projects can still find them.
-async function scopeDocs(chat, requested) {
+// What a project's chats read:
+//   - the project's own specs (project and other kinds; the ones switched off on Project setup are skipped)
+//   - the project's contract documents (always)
+//   - the Library standards attached to the project, at the revision the project is bound to (minus unticked files)
+//   - with the company archive on: other projects' specs and every other Library document (labeled as not binding)
+// Contract documents and submittals of OTHER projects are never included.
+async function scopeDocs(chat, requested, ctx) {
   const useAll = chat.useArchive && requested !== 'project';
-  let docs = await listDocs({ projectId: useAll ? null : chat.projectId, readyOnly: true, specsOnly: true });
-  docs = docs.filter((d) => !(d.projectId === chat.projectId && d.enabled === false));
+  const lib = ctx.library;
+  const own = (await listDocs({ projectId: chat.projectId, readyOnly: true })).filter((d) => kindOf(d) !== 'submittal' && !(d.enabled === false && isSpec(d)));
+  const bound = (await pool([...lib.bound.keys()], 8, (id) => getDoc(id))).filter((d) => d && d.status === 'ready');
+  let docs = [...own, ...bound];
+  if (useAll) {
+    const have = new Set(docs.map((d) => d.id));
+    docs = docs.concat((await listDocs({ readyOnly: true, specsOnly: true })).filter((d) => d.projectId !== chat.projectId && !have.has(d.id)));
+  }
   return { docs, useAll };
 }
 
-const KIND_LABEL = { project: 'PROJECT SPEC', other: 'OTHER SPEC', submittal: 'SUBMITTAL' };
-const wantKind = (k) => (k === 'project' || k === 'other' ? k : null);
+/** Which Library documents this project is bound to, and what every Library document is (for labels and the context block). */
+async function loadLibraryContext(chat) {
+  const project = await getProject(chat.projectId);
+  const standards = await listStandards();
+  const bound = new Map(); // docId -> { standardName, revisionDate, revisionLabel, basis }
+  const all = new Map(); // docId -> { standardId, standardName, dates: [...] }
+  const pins = [];
+  for (const std of standards) {
+    for (const rev of std.revisions) {
+      for (const id of rev.docIds) {
+        const cur = all.get(id) || { standardId: std.id, standardName: std.name, dates: [] };
+        cur.dates.push(rev.date);
+        all.set(id, cur);
+      }
+    }
+  }
+  for (const pin of project?.standards || []) {
+    const std = standards.find((x) => x.id === pin.standardId);
+    const rev = std && findRevision(std, pin.revisionId);
+    if (!rev) continue;
+    const off = new Set(pin.off || []);
+    for (const id of rev.docIds) if (!off.has(id)) bound.set(id, { standardName: std.name, revisionDate: rev.date, revisionLabel: revisionLabel(rev), basis: pin.basis });
+    const newer = sortedRevisions(std).filter((r) => r.date > rev.date);
+    pins.push({ std, rev, pin, newer });
+  }
+  return { project, bound, all, pins };
+}
+
+const BASIS_TEXT = { bid: 'in effect on the bid date', award: 'in effect on the award date', manual: 'chosen by the team' };
+
+/** The per-project facts Claude needs to judge which revision binds: dates, pinned revisions, newer ones. */
+function projectContextText(lib) {
+  const { project, pins } = lib;
+  if (!project) return '';
+  const lines = ['Project context'];
+  lines.push(`- Project: ${project.name}. Bid date: ${project.bidDate || 'not recorded'}. Award date: ${project.awardDate || 'not recorded'}.`);
+  if (!pins.length) lines.push('- No Library standards are attached to this project.');
+  for (const { std, rev, pin, newer } of pins) {
+    lines.push(`- ${std.name}: this project is bound to revision ${rev.date}${rev.label ? ` ("${rev.label}")` : ''}, ${BASIS_TEXT[pin.basis] || BASIS_TEXT.manual}${pin.chosenBy ? ` (chosen by ${pin.chosenBy})` : ''}.`
+      + (newer.length ? ` Newer revision${newer.length === 1 ? '' : 's'} in the Library: ${newer.map((r) => r.date).join(', ')}. These do not apply unless the contract or a change order says so.` : ' It is the newest revision in the Library.'));
+  }
+  return lines.join('\n');
+}
+
+const KIND_LABEL = { project: 'PROJECT SPEC', other: 'OTHER SPEC', submittal: 'SUBMITTAL', contract: 'CONTRACT' };
+const wantKind = (k) => (k === 'project' || k === 'other' || k === 'contract' ? k : null);
 const noRefs = (s) => String(s || '').replace(/\[ref:[0-9a-f]{8}:\d+\]/g, '');
 const dateOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 
-function label(doc, chat, projectNames) {
-  const where = doc.projectId === chat.projectId ? 'this project' : `archive: ${projectNames.get(doc.projectId) || 'other project'}`;
-  return `[doc ${doc.id} | ${KIND_LABEL[kindOf(doc)]} | ${doc.title}${doc.section ? ` (${doc.section})` : ''} | ${where}]`;
+function label(doc, chat, ctx) {
+  let where;
+  const bound = ctx.library?.bound.get(doc.id);
+  const lib = ctx.library?.all.get(doc.id);
+  if (bound) where = `bound revision: ${bound.standardName}, revision ${bound.revisionDate}${bound.revisionLabel && !/^Revision /.test(bound.revisionLabel) ? ` (${bound.revisionLabel})` : ''} (applies to this project)`;
+  else if (lib) {
+    const pin = ctx.library.pins.find((x) => x.std.id === lib.standardId);
+    where = `archive: Library ${lib.standardName}, revision ${[...new Set(lib.dates)].sort().join(' / ')} - NOT this project's revision${pin ? ` (this project is bound to ${pin.rev.date})` : ' (this standard is not attached to this project)'}`;
+  } else where = doc.projectId === chat.projectId ? 'this project' : `archive: ${ctx.projectNames.get(doc.projectId) || 'other project'}`;
+  return `[doc ${doc.id} | ${KIND_LABEL[kindOf(doc)]} | ${doc.title}${doc.section ? ` (${doc.section})` : ''}${doc.docDate ? ` (file dated ${doc.docDate})` : ''} | ${where}]`;
 }
 
 async function runTool(block, chat, ctx) {
@@ -195,7 +265,7 @@ async function runTool(block, chat, ctx) {
     if (block.name === 'search_specs') {
       const query = String(input.query || '').trim();
       if (!query) return { text: 'Error: query is empty.', error: true };
-      let { docs, useAll } = await scopeDocs(chat, input.scope);
+      let { docs, useAll } = await scopeDocs(chat, input.scope, ctx);
       const kind = wantKind(input.kind);
       if (kind) docs = docs.filter((d) => kindOf(d) === kind);
       if (input.section) {
@@ -215,7 +285,7 @@ async function runTool(block, chat, ctx) {
       const lines = [`${hits.length} passage(s) for "${query}" across ${docs.length} document(s):`, ''];
       for (const h of hits) {
         ctx.seen.add(h.doc.id);
-        lines.push(`${label(h.doc, chat, ctx.projectNames)} page ${h.p}`);
+        lines.push(`${label(h.doc, chat, ctx)} page ${h.p}`);
         lines.push(excerpt(h.text, query, 900));
         lines.push('');
       }
@@ -234,7 +304,7 @@ async function runTool(block, chat, ctx) {
       if (!hits.length) return { text: `No passages in the submittal matched "${query}". Try other words, or read_pages.` };
       const lines = [`${hits.length} passage(s) in the submittal for "${query}":`, ''];
       for (const h of hits) {
-        lines.push(`${label(h.doc, chat, ctx.projectNames)} page ${h.p}`);
+        lines.push(`${label(h.doc, chat, ctx)} page ${h.p}`);
         lines.push(excerpt(h.text, query, 900));
         lines.push('');
       }
@@ -242,7 +312,7 @@ async function runTool(block, chat, ctx) {
     }
 
     if (block.name === 'read_pages') {
-      const { docs } = await scopeDocs(chat, 'all');
+      const { docs } = await scopeDocs(chat, 'all', ctx);
       const id = String(input.document_id || '').trim();
       const doc = docs.find((d) => d.id === id) || (ctx.subject && ctx.subject.id === id ? ctx.subject : null);
       if (!doc) return { text: 'Error: no such document id in this scope. Use an id from search results or list_documents.', error: true };
@@ -254,20 +324,20 @@ async function runTool(block, chat, ctx) {
       const out = [];
       for (let p = start; p <= end; p++) {
         const page = ix?.pages.find((x) => x.p === p);
-        out.push(`${label(doc, chat, ctx.projectNames)} page ${p}\n${page ? page.text.slice(0, 7000) : '(no text on this page)'}`);
+        out.push(`${label(doc, chat, ctx)} page ${p}\n${page ? page.text.slice(0, 7000) : '(no text on this page)'}`);
       }
       return { text: out.join('\n\n') };
     }
 
     if (block.name === 'list_documents') {
-      let { docs } = await scopeDocs(chat, input.scope);
+      let { docs } = await scopeDocs(chat, input.scope, ctx);
       const lk = wantKind(input.kind);
       if (lk) docs = docs.filter((d) => kindOf(d) === lk);
       const f = String(input.filter || '').toLowerCase().trim();
-      if (f) docs = docs.filter((d) => `${d.title} ${d.section} ${ctx.projectNames.get(d.projectId) || ''}`.toLowerCase().includes(f));
+      if (f) docs = docs.filter((d) => `${d.title} ${d.section} ${ctx.projectNames.get(d.projectId) || ''} ${ctx.library.all.get(d.id)?.standardName || ''}`.toLowerCase().includes(f));
       ctx.events.push({ type: 'list', count: docs.length });
       docs.slice(0, 120).forEach((d) => ctx.seen.add(d.id));
-      const rows = docs.slice(0, 120).map((d) => `${label(d, chat, ctx.projectNames)} ${d.pages} pages`);
+      const rows = docs.slice(0, 120).map((d) => `${label(d, chat, ctx)} ${d.pages} pages`);
       return { text: rows.length ? `${docs.length} document(s):\n${rows.join('\n')}` : 'No documents found.' };
     }
 
@@ -402,7 +472,8 @@ export async function advanceTurn(chat, { text } = {}) {
     const d = await getDoc(chat.subjectDocId);
     if (d && d.status === 'ready' && d.projectId === chat.projectId && !isSpec(d)) subject = d;
   }
-  const ctx = { events: [], seen: new Set(pending.seen), projectNames, subject };
+  const library = await loadLibraryContext(chat);
+  const ctx = { events: [], seen: new Set(pending.seen), projectNames, subject, library };
 
   const model = CHAT_MODELS[chat.model] ? chat.model : defaultChatModel();
   const rounds = maxRounds(chat);
@@ -411,6 +482,8 @@ export async function advanceTurn(chat, { text } = {}) {
   const system = [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }];
   const extra = modePrompt({ ...chat, mode }, subject);
   if (extra) system.push({ type: 'text', text: extra });
+  const projectContext = projectContextText(library);
+  if (projectContext) system.push({ type: 'text', text: projectContext });
 
   const body = {
     model,

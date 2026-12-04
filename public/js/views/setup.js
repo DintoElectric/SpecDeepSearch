@@ -1,9 +1,11 @@
-// Project setup: upload this job's specs and reference standards, and tick which of them the
-// project's chat, RFI review, submittal review and conflict scans read.
+// Project setup: this job's dates, its specs, the owner standards it is bound to (from the Library),
+// its contract documents, and which of them the project's chat, RFI review, submittal review and conflict scans read.
 import { api } from '../api.js';
 import { KINDS, deleteDocDialog, docsOfKind, docsTable, editDocDialog, uploadZone } from '../docs.js';
 import { loadRuns, runList } from '../runs.js';
-import { confirmDialog, errorBox, formModal, h, icon, spinner, toast, fill } from '../ui.js';
+import { attachDialog, standardsBlock } from '../standards.js';
+import { confirmDialog, errorBox, fmtDay, formModal, h, icon, spinner, toast, fill } from '../ui.js';
+import { adoptDialog } from './cleanup.js';
 import { projectBar } from './projectbar.js';
 
 const SPEC_KINDS = ['project', 'other'];
@@ -22,17 +24,28 @@ export async function setupView(el, ctx, projectId) {
   const me = ctx.state.user;
   const canManage = () => me.role === 'admin' || data.project.ownerId === me.id;
   const sections = {};
-  for (const k of SPEC_KINDS) sections[k] = { count: h('small', { class: 'muted', dataset: { count: k } }), table: h('div', {}) };
+  for (const k of [...SPEC_KINDS, 'contract']) sections[k] = { count: h('small', { class: 'muted', dataset: { count: k } }), table: h('div', {}) };
   const headEl = h('div', { class: 'setup-head' });
   const summaryEl = h('div', {});
+  const standardsEl = h('div', {});
   const scansEl = h('div', {});
   const scanBtn = h('button', { class: 'btn small primary', type: 'button', onclick: conflictScan }, 'Scan for conflicts');
-  const specs = () => data.documents.filter((d) => d.kind !== 'submittal');
+  const specs = () => data.documents.filter((d) => d.kind === 'project' || d.kind === 'other');
+  const boundDocs = () => data.standards.flatMap((p) => (p.docs || []).map((d) => ({ ...d, enabled: !(p.off || []).includes(d.id) })));
 
   async function reload() {
     [data, scanEntries] = await Promise.all([api.project(projectId), loadRuns(projectId, 'conflict_scan')]);
     drawAll();
   }
+  // After ticking a standard's files: update the numbers, leave the open lists alone.
+  async function softRefresh() {
+    try {
+      const d = await api.project(projectId);
+      data.standards = d.standards;
+      drawSummary();
+    } catch { /* the next full load shows the truth */ }
+  }
+  const standardsChanged = async (opts) => (opts?.soft ? softRefresh() : reload());
 
   // ---- header ----
   function drawHead() {
@@ -40,7 +53,14 @@ export async function setupView(el, ctx, projectId) {
     fill(headEl,
       h('div', { class: 'grow' },
         p.description ? h('p', {}, p.description) : h('p', { class: 'muted' }, 'No description.'),
-        h('small', { class: 'muted' }, `Owner: ${p.ownerName}`)),
+        h('small', { class: 'muted' }, `Owner: ${p.ownerName}`),
+        h('div', { class: 'dates', style: 'margin-top:0.35rem' },
+          p.bidDate ? h('span', { class: 'badge' }, `Bid ${fmtDay(p.bidDate)}`) : null,
+          p.awardDate ? h('span', { class: 'badge accent' }, `Awarded ${fmtDay(p.awardDate)}`) : null,
+          !p.bidDate && !p.awardDate
+            ? h('span', { class: 'muted small-text' }, 'No bid or award date yet. ', canManage() ? h('button', { class: 'linklike', type: 'button', onclick: editProject }, 'Add them') : null,
+              ' (they pick which revision of an owner standard binds this job).')
+            : null)),
       canManage() ? h('div', { class: 'row' },
         h('button', { class: 'btn small', type: 'button', onclick: editProject }, icon('edit', 14), 'Edit project'),
         h('button', { class: 'btn small danger', type: 'button', onclick: removeProject }, icon('trash', 14), 'Delete project')) : null);
@@ -53,6 +73,11 @@ export async function setupView(el, ctx, projectId) {
       fields: [
         { name: 'name', label: 'Project name', value: p.name },
         { name: 'description', label: 'Description', type: 'textarea', value: p.description },
+        { name: 'bidDate', type: 'date', label: 'Bid date', value: p.bidDate || '' },
+        {
+          name: 'awardDate', type: 'date', label: 'Award date', value: p.awardDate || '',
+          help: 'A job is bound to the revision of an owner standard (such as Yale\'s) that was in effect when it was awarded. These dates are used to suggest it.',
+        },
         { name: 'shared', type: 'checkbox', label: 'Share this project with everyone', value: p.shared },
       ],
       onSubmit: async (v) => {
@@ -64,7 +89,7 @@ export async function setupView(el, ctx, projectId) {
 
   async function removeProject() {
     const n = data.documents.length;
-    const ok = await confirmDialog(`Delete "${data.project.name}"? This permanently removes its ${n} document${n === 1 ? '' : 's'} (including from the company archive) and all of its chats. Its questions, reviews and RFIs stay in the company History (you can remove them there).`, { confirmLabel: 'Delete project' });
+    const ok = await confirmDialog(`Delete "${data.project.name}"? This permanently removes its ${n} document${n === 1 ? '' : 's'} (including from the company archive) and all of its chats. Standards from the Library stay in the Library. Its questions, reviews and RFIs stay in the company History (you can remove them there).`, { confirmLabel: 'Delete project' });
     if (!ok) return;
     try {
       await api.deleteProject(data.project.id);
@@ -77,8 +102,8 @@ export async function setupView(el, ctx, projectId) {
 
   // ---- which specs are in use ----
   async function setEnabled({ ids, kind }, enabled) {
-    const ready = data.documents.filter((d) => d.status === 'ready' && d.kind !== 'submittal');
-    const targets = ids ? ready.filter((d) => ids.includes(d.id)) : ready.filter((d) => (d.kind === 'other' ? 'other' : 'project') === kind);
+    const ready = specs().filter((d) => d.status === 'ready');
+    const targets = ids ? ready.filter((d) => ids.includes(d.id)) : ready.filter((d) => d.kind === kind);
     const before = targets.map((d) => [d, d.enabled]);
     targets.forEach((d) => { d.enabled = enabled; });
     drawDocs();
@@ -89,6 +114,23 @@ export async function setupView(el, ctx, projectId) {
       drawDocs();
       toast(e.message, 'bad');
     }
+  }
+
+  function drawSummary() {
+    const own = specs().filter((d) => d.status === 'ready');
+    const bound = boundDocs();
+    const total = own.length + bound.length;
+    const on = own.filter((d) => d.enabled !== false).length + bound.filter((d) => d.enabled).length;
+    const contracts = docsOfKind(data.documents, 'contract').filter((d) => d.status === 'ready').length;
+    fill(summaryEl, !total
+      ? h('div', { class: 'notice warn' }, icon('alert'), 'No specs yet. Upload this job\'s specifications below (and attach the owner standard from the Library), then open the Chat.')
+      : !on
+        ? h('div', { class: 'notice warn' }, icon('alert'), 'No specs are ticked, so the chat, RFI review and submittal review have nothing to read. Tick the ones to use.')
+        : h('p', { class: 'muted', style: 'margin:0 0 0.9rem' }, `${on} of ${total} specs are in use${contracts ? `, plus ${contracts} contract document${contracts === 1 ? '' : 's'} (always read)` : ''}. Untick a spec to stop this project's chat, RFI review, submittal review and conflict scan from reading it. Unticked specs stay in the company archive.`));
+    const ownOn = (kind) => own.filter((d) => d.kind === kind && d.enabled !== false).length;
+    const otherOn = ownOn('other') + bound.filter((d) => d.enabled).length;
+    scanBtn.disabled = !otherOn || !ownOn('project');
+    scanBtn.title = scanBtn.disabled ? 'Needs at least one ticked project spec and one ticked other spec' : '';
   }
 
   function drawDocs() {
@@ -105,23 +147,25 @@ export async function setupView(el, ctx, projectId) {
         onDelete: (d) => deleteDocDialog(d, reload),
       }));
     }
-    const ready = specs().filter((d) => d.status === 'ready');
-    const on = ready.filter((d) => d.enabled !== false).length;
-    fill(summaryEl, !ready.length
-      ? h('div', { class: 'notice warn' }, icon('alert'), 'No specs yet. Upload this job\'s specifications below, then open the Chat.')
-      : !on
-        ? h('div', { class: 'notice warn' }, icon('alert'), 'No specs are ticked, so the chat, RFI review and submittal review have nothing to read. Tick the ones to use.')
-        : h('p', { class: 'muted', style: 'margin:0 0 0.9rem' }, `${on} of ${ready.length} specs are in use. Untick one to stop this project's chat, RFI review, submittal review and conflict scan from reading it. Unticked specs stay in the company archive.`));
-    const others = docsOfKind(data.documents, 'other').filter((d) => d.status === 'ready' && d.enabled !== false).length;
-    scanBtn.disabled = !others || !docsOfKind(data.documents, 'project').some((d) => d.status === 'ready' && d.enabled !== false);
-    scanBtn.title = scanBtn.disabled ? 'Needs at least one ticked project spec and one ticked other spec' : '';
+    const contracts = docsOfKind(data.documents, 'contract');
+    sections.contract.count.textContent = contracts.length ? `${contracts.length} document${contracts.length === 1 ? '' : 's'}, always read` : '';
+    fill(sections.contract.table, docsTable({
+      docs: contracts, kind: 'contract',
+      onEdit: (d) => editDocDialog(d, reload),
+      onDelete: (d) => deleteDocDialog(d, reload),
+    }));
+    drawSummary();
+  }
+
+  function drawStandards() {
+    fill(standardsEl, standardsBlock({ project: data.project, pins: data.standards, onChanged: standardsChanged }));
   }
 
   // ---- conflict scan ----
   function conflictScan() {
     formModal({
       title: 'Scan for conflicts', submitLabel: 'Start scan',
-      intro: 'Compares the ticked Other specs with the ticked Project specs and lists where they disagree, with earlier cases from the company history.',
+      intro: 'Compares the ticked Other specs with the ticked Project specs (and checks the contract documents) and lists where they disagree, with earlier cases from the company history.',
       fields: [{ name: 'notes', type: 'textarea', label: 'Focus (optional)', placeholder: 'For example: Division 28 video surveillance and access control. Leave blank to scan the highest-risk topics.' }],
       onSubmit: async (v) => {
         const { chat } = await api.createChat(projectId, { mode: 'conflict_scan', notes: v.notes });
@@ -139,15 +183,23 @@ export async function setupView(el, ctx, projectId) {
 
   function specSection(kind) {
     const meta = KINDS[kind];
+    const isOther = kind === 'other';
     return h('div', { class: 'spec-section', dataset: { kind } },
-      h('div', { class: 'row wrap' }, h('h3', { class: 'grow' }, meta.title), sections[kind].count),
+      h('div', { class: 'row wrap' },
+        h('h3', { class: 'grow' }, meta.title), sections[kind].count,
+        isOther ? h('button', { class: 'btn small', type: 'button', onclick: () => attachDialog({ project: data.project, onDone: reload }) }, icon('layers', 14), 'Attach from Library') : null,
+        isOther && me.role === 'admin' && docsOfKind(data.documents, 'other').length
+          ? h('button', { class: 'btn small', type: 'button', title: 'Move the reference specs uploaded to this project into a Library standard', onclick: () => adoptDialog({ projectId, onDone: reload }) }, 'Move uploads into the Library') : null),
       h('p', { class: 'muted small-text' }, meta.blurb),
+      isOther ? h('div', { class: 'std-section' }, h('h4', {}, 'Standards from the Library'), standardsEl) : null,
+      isOther ? h('h4', { style: 'margin:1rem 0 0.4rem' }, 'Files uploaded to this project') : null,
       uploadZone({ projectId, kind, getDocs: () => data.documents, onUploaded: reload }),
       h('div', { style: 'margin-top:0.9rem' }, sections[kind].table));
   }
 
   function drawAll() {
     drawHead();
+    drawStandards();
     drawDocs();
     drawScans();
   }
@@ -159,6 +211,7 @@ export async function setupView(el, ctx, projectId) {
 
   function build() {
     el.className = 'project-frame';
+    const meta = KINDS.contract;
     fill(el,
       projectBar(data.project, 'setup'),
       h('div', { class: 'page' },
@@ -166,6 +219,11 @@ export async function setupView(el, ctx, projectId) {
         h('section', { class: 'card', style: 'margin-bottom:1.1rem' },
           h('div', { class: 'card-head' }, h('h2', {}, 'Specifications')),
           summaryEl, specSection('project'), specSection('other')),
+        h('section', { class: 'card', style: 'margin-bottom:1.1rem' },
+          h('div', { class: 'card-head' }, h('h2', {}, meta.title), sections.contract.count),
+          h('p', { class: 'muted small-text' }, meta.blurb),
+          uploadZone({ projectId, kind: 'contract', getDocs: () => data.documents, onUploaded: reload }),
+          h('div', { style: 'margin-top:0.9rem' }, sections.contract.table)),
         h('section', { class: 'card' },
           h('div', { class: 'card-head' }, h('h2', {}, 'Conflict scan'), scanBtn),
           h('p', { class: 'muted small-text' }, 'Finds where your Other specs (for example the owner standard) and the Project specs disagree on the same thing, before a submittal is returned or work is built wrong.'),

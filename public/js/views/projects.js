@@ -9,6 +9,11 @@ export function newProjectDialog(navigate) {
     fields: [
       { name: 'name', label: 'Project name', placeholder: 'e.g. Yale Osborn Memorial Labs' },
       { name: 'description', label: 'Description (optional)', type: 'textarea' },
+      { name: 'bidDate', type: 'date', label: 'Bid date (optional)' },
+      {
+        name: 'awardDate', type: 'date', label: 'Award date (optional)',
+        help: 'A job is bound to the revision of an owner standard (such as Yale\'s) that was in effect when it was awarded. You can add or change the dates on Project setup.',
+      },
       {
         name: 'shared', type: 'checkbox', label: 'Share this project with everyone',
         help: 'Shared projects can be opened by every user. Either way, uploaded specs are added to the company archive.',

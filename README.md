@@ -5,6 +5,10 @@ A private web app for searching construction specifications with Claude, the sam
 - **Sign-in pages of your own.** Username and password, no public sign-up. An admin adds people.
 - **Projects.** Each project opens on its **Chat**. Four buttons across the top take you around it: **Chat**, **Project setup** (upload specs and tick which ones Claude reads), **RFI review** and **Submittal review**.
 - **Project specs vs. Other specs.** Setup has two upload areas: **Project specs** (the job's own specifications) and **Other specs** (reference material such as the owner's design standards). Tick or untick each spec to choose what the project's chat, RFI review, submittal review and conflict scan read.
+- **Library of standards.** Owner standards such as Yale's are stored once, as one bundle with dated revisions, and any job can attach the revision that was in effect when it was bid or awarded. No more uploading the Yale specs to every project.
+- **Contract documents.** Upload the contract (exhibits, tools and equipment lists, general conditions) to a project and its chats, RFI reviews and submittal reviews read it every time.
+- **Update check.** The app looks at the owner's standards web page about every three months, and whenever you press a button, and raises an alert when something looks newer than what the Library holds.
+- **Duplicate purge.** The same file is not stored twice, and Admin can clean up copies that were uploaded before.
 - **Submittal pre-review.** Upload a submittal and Claude checks it against the ticked specs before it goes to the GC/CM, flags where the project spec and the owner standard disagree, and says whether it is ready, needs fixes, or should be held.
 - **RFI review.** Describe an issue or paste a draft RFI. Claude checks whether the specs already answer it, then drafts or tightens the RFI.
 - **History that teaches the next job.** Every question, review and RFI is logged company-wide. When you record how an RFI or submittal turned out, later chats on other jobs find it and warn you ("on OML the owner standard governed; the RFI confirmed it"). Optional feed to the Dinto Technologies Hub.
@@ -79,7 +83,7 @@ git push
 | Button | What is there |
 |---|---|
 | **Chat** (the project's main page) | Ask in plain language. Section numbers and product names help ("26 05 33 pull box gauge"). A chip at the top shows how many specs are in use. The *Company archive* switch controls whether other projects are searched. |
-| **Project setup** | Upload **Project specs** and **Other specs**, and tick which ones the project reads. Also edit or delete the project, and run a **Conflict scan**. |
+| **Project setup** | Set the **bid and award dates**, upload **Project specs** and **Contract documents**, attach **Library standards** (and pick the revision), upload **Other specs** that are not in the Library, and tick which ones the project reads. Also edit or delete the project, and run a **Conflict scan**. |
 | **RFI review** | Start an RFI from an issue or a draft, and see the project's RFIs with how each was answered. |
 | **Submittal review** | Upload submittals, pre-review them, and see each review's verdict and outcome. |
 
@@ -88,6 +92,47 @@ git push
 - **Uploading.** PDF, TXT, MD and CSV. Keep the browser tab open until the file shows "Ready". Text is read in your browser, so large scanned files take a few minutes (about 3 pages are OCR'd at a time).
 - **Verify numbers.** Pages read by OCR carry a warning in the viewer. Use "Open original PDF" to confirm gauges, voltages and ratings before relying on them.
 - **Archive page.** Direct keyword search across everything, plus a list of all documents. A Type menu limits both the search and the list to project specs or other specs.
+
+### Library: owner standards with revisions
+
+**Library** (top bar) holds standards that several jobs share, such as the Yale Design Standards. Each standard is a **bundle** with dated **revisions**.
+
+- **Create a standard** (name, publisher, and an admin can add the owner's web address). Then **New revision**: type the revision date (the date the owner issued that set) and drop the files in. A new revision starts with the earlier revision's files, so you only upload what changed. A file that did not change is stored once and shared by every revision that uses it. A file that replaces an earlier one in the new revision (same section number) takes its place there only; older revisions keep theirs. **Compare** lists what was added, replaced or removed between two revisions.
+- **File dates.** If a file name carries a date (for example `26 05 33 Raceway and Boxes_08_01_17.pdf` or `..._20220328.pdf`), the app reads it and shows "File dated Aug 1, 2017". It is a hint from the name, not proof.
+- **Attach to a job.** On **Project setup**, set the **Bid date** and **Award date**, then **Attach from Library**. The app suggests the revision that was in effect on the award date (and shows the one in effect at bid). It never picks the newest revision just because it is newest, and it does not guess when there is no award date. You decide, and the choice is recorded with who made it and when. Which revision actually binds depends on your contract's wording (see the example below); the dates are a starting point.
+- **Locked to that revision.** From then on the project's chats read only that revision. If the owner issues a newer one, the project is told one exists and stays where it is unless someone deliberately changes it. A revision that a project uses cannot be changed or deleted by a regular user.
+- **Untick files** of the bound revision on that project, the same way as other specs.
+- **The Archive** lists Library files by name ("Library: Yale Camera Standards, revision Mar 28, 2022") and chats that search the archive label anything outside the project's own revision "NOT this project's revision".
+
+Example from OML: Yale updated its standard in the middle of a job and the GC said the new one applied. The project was attached to the revision in effect at award, so the answer shows that revision, notes that a newer one exists, and says it applies only if the contract or a change order says so.
+
+### Contract documents
+
+On **Project setup**, upload the contract (and anything else that binds the job) to **Contract documents**. They are **always read** by this project's chats, RFI reviews, submittal reviews and conflict scans, so there is no tick box. Questions such as "what does the contract require for tools?" search them first. Example from OML: the contract called for dual-handle pistol-grip band saws; a search of the contract documents finds that line, so the question is answered before anyone fights the GC.
+
+Contract documents and submittals are private to their project: they are **never added to the company archive** and only people who can open the project can read them. The History log can still record a question and answer from a project, as before.
+
+### Checking whether a standard has been updated
+
+On a standard's page, **Is it current?** shows when it was last checked and what was found.
+
+- **Automatically.** Netlify runs a scheduled task once a day. It only acts when a standard's check is due (every 90 days by default; an admin can change that per standard). It never changes your files.
+- **Check the website now.** Runs the same check on demand (one per minute at most).
+- **I checked it myself.** Record that someone compared the owner's site by hand, with a note.
+- **What it looks at.** The standard's web page (an admin sets the address, and which divisions to watch, for example 26, 27, 28). It reads the list of PDF links and, for each, the file's date and size from the web server. **Nothing is downloaded.** It compares that with its last look and with the revision dates in the Library.
+- **If it finds something**, the Library link shows a dot, the standard shows an alert listing the files that look new or changed, and the Hub feed gets an event. Download the new files from the owner's site and add them as a new revision, then **Acknowledge** the alert. Projects already bound to an older revision keep reading it.
+- **If it cannot check** (the site was down, the page changed shape), it says "could not check", never "unchanged".
+- **Limits.** This is a best-effort tripwire, not a guarantee. A file replaced under the same name, date and size is not noticed, and the owner's web server may not report dates. The owner's website and the contract govern. Keep checking by hand when it matters, and record it.
+
+### Archive cleanup (admin)
+
+**Admin > Archive cleanup** finds files stored more than once (same words, even if the file bytes differ) and offers to:
+
+- **Remove extra copies** of a file within one job (nothing else is removed, and old citations keep opening, because the removed copy is redirected to the kept one);
+- **Merge a job's copy into the Library** when the Library already holds the same file, so only the Library copy remains and the job reads it through its bound revision;
+- **Move a job's reference specs into a Library standard**, as one dated revision. The job is bound to that revision, its tick marks carry over, and the files leave the job's own uploads.
+
+Nothing is deleted until you choose. Going forward, uploading a file that is already stored is caught for you: if the Library has it, the app says so and links to it; if another job has it, you can still add it to this job on purpose ("Add it to this project anyway"); if this job has it, it is skipped.
 
 ### Submittal pre-review
 
@@ -151,7 +196,7 @@ question                  --->  /api/chats/:id/turn  (one round) -----> Sonnet p
 - **Why each question is several requests:** a deep search can take longer than 60 seconds in total, so each request does *one* round (one Claude call plus the searches it asked for). The browser keeps asking until the answer is done. If you close the tab mid-answer, reopen the chat and press Resume.
 - **Search:** BM25 keyword ranking over page-sized passages (`netlify/lib/search.mjs`). Exact terms such as section numbers, product names and standards are what specs are full of, and Claude re-searches with synonyms. Passages from the current project get a ranking boost over the archive.
 - **Guided modes** (pre-review, RFI, scan) use the same loop with a different instruction and more rounds (up to 14), and long reports continue across several Claude calls so no single request runs past the 60-second limit.
-- **Storage:** Netlify Blobs stores named `sds-users`, `sds-projects`, `sds-docs`, `sds-index`, `sds-files`, `sds-chats`, `sds-auth`, `sds-history`. Sign-in uses scrypt password hashes and signed HttpOnly cookies.
+- **Storage:** Netlify Blobs stores named `sds-users`, `sds-projects`, `sds-docs`, `sds-index`, `sds-files`, `sds-chats`, `sds-auth`, `sds-history`, `sds-library`. Sign-in uses scrypt password hashes and signed HttpOnly cookies.
 
 ## 5. Costs (rough, at list prices)
 
@@ -182,12 +227,18 @@ Without a `.env`, the dev server signs you in as `admin` / `admin-dev-pw`.
 | Scanned PDF fails during "Reading scanned pages" | OCR needs the API key and credit. The upload is cleaned up automatically; try again. |
 | Search seems to miss something | Rephrase with the spec's own words or a section number. Keyword search does not know synonyms, but Claude usually retries with some. |
 | After updating search code | Admin > Rebuild search index. |
+| Library says "could not check" | The owner's page was unreachable or its format changed. Press **Check the website now** again later, open the page with **Open the website**, and use **I checked it myself**. Make sure the address starts with `https://` and is the page that lists the PDFs. |
+| No automatic check ran | Scheduled functions run only on the production deploy. Look at Netlify > Logs > Functions > `standards-check`. A standard is skipped until its next check is due (default 90 days) and when it has no web address. |
+| A file is "NOT this project's revision" in an answer | It is in the company archive but belongs to a revision this project is not bound to. Attach the right revision on Project setup if the project should use it. |
 
 ## 8. Things to know
 
 - **Deploy previews share data.** Netlify Blobs stores are site-wide, so a deploy preview or branch deploy reads and writes the same data as production. Avoid destructive testing on previews.
 - **Scale.** Search loads page indexes from Blobs per request. That is comfortable for a few hundred documents. If the archive grows far beyond that, the next step is moving the index to a database with full-text or vector search.
 - **History quality.** History is only as good as what gets recorded. A review that nobody recorded the outcome for still shows up, marked "outcome: not recorded", and Claude is told to treat it as unconfirmed.
+- **Who can do what in the Library.** Any signed-in user can create a standard, add revisions and files, and attach a standard to a project. Only an admin can set the owner's web address and watch list, delete a standard, change a project's revision after it was chosen, or run Archive cleanup.
+- **The update check is not live-tested against Yale.** It is written for a normal web page of PDF links and has been tested against a stand-in site, not Yale's real pages or Netlify's scheduler. After you set the address, press **Check the website now** and read what it reports. If Yale's site is organized differently, it will say it could not check or find nothing, and the manual check still works.
+- **Scheduled tasks run on production.** Netlify runs scheduled functions only on the published production deploy, not on previews or branch deploys.
 - **Ticked specs are a project setting, not a permission.** They change what this project's chats read. They do not hide a spec from the company archive.
 - **No live typing effect.** Search steps appear as they finish; the final answer appears when it is complete.
 - **Tables in PDFs** are flattened to text. Scanned tables are transcribed row by row with ` | ` between cells.
@@ -204,7 +255,11 @@ public/                   the web app (plain ES modules, no framework)
 public/js/ingest.js       in-browser PDF reading, OCR, chunked upload
 public/js/docs.js         upload box, document table and edit/delete dialogs (setup + submittals)
 public/js/runs.js         lists of RFIs, reviews and scans with their outcomes
-public/js/views/          one file per page: chat, setup, rfi, submittals, history, archive, admin
+public/js/views/          one file per page: chat, setup, rfi, submittals, history, archive, library, admin, cleanup
+public/js/standards.js    attach-a-standard dialog and the bound-standard block on Project setup
+netlify/lib/library.mjs   standards, revisions, bid/award logic, duplicate detection and cleanup
+netlify/lib/library-routes.mjs  /api/library, project pinning and cleanup routes
+netlify/lib/standards-check.mjs the website update check (also run by netlify/functions/standards-check.mjs, daily)
 netlify/lib/agent.mjs     the search loop and the chat / review / RFI / scan prompts
 netlify/lib/history.mjs   company history log and its search
 netlify/lib/feed.mjs      optional feed to the Dinto Technologies Hub

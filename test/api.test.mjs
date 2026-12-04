@@ -1,6 +1,7 @@
 // End-to-end API test: runs the real api.mjs against a temp data folder and a fake Claude server.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -293,7 +294,7 @@ test('chat labels each source as a project spec or other spec and can filter by 
   assert.equal(unfiltered.rounds[0].events[0].kind, null);
   assert.match(claudeCalls[0].system[0].text, /OTHER SPEC/); // prompt explains the two kinds
   const props = claudeCalls[0].tools.find((t) => t.name === 'search_specs').input_schema.properties;
-  assert.deepEqual(props.kind.enum, ['project', 'other', 'any']);
+  assert.deepEqual(props.kind.enum, ['project', 'other', 'contract', 'any']);
 
   claudeCalls = [];
   const filtered = await ask(chat.id, admin, 'KIND:other pull box gauge?');
@@ -628,6 +629,66 @@ test('deleting a document removes it from search; project delete cascades', asyn
   assert.ok(!r.data.results.some((x) => x.docId === docId)); // the deleted document is gone (the other spec still matches)
   assert.equal((await call('DELETE', `/api/projects/${projB.id}`, { cookie: admin })).status, 200);
   assert.equal((await call('GET', '/api/archive/documents', { cookie: admin })).data.documents.length, 0);
+});
+
+test('chats read the bound standard revision and the contract; other revisions are labeled as not binding', async () => {
+  const hash = (t) => crypto.createHash('sha256').update(t).digest('hex');
+  const std = (await call('POST', '/api/library', { cookie: admin, body: { name: 'Yale Standards' } })).data.standard;
+  const libUpload = async (revId, filename, text) => {
+    const st = await call('POST', `/api/library/${std.id}/revisions/${revId}/documents`, { cookie: admin, body: { filename, size: 100, fileHash: hash(filename + text) } });
+    const id = st.data.doc.id;
+    await call('PUT', `/api/documents/${id}/parts/0`, { cookie: admin, body: Buffer.from('%PDF'), raw: true });
+    await call('POST', `/api/documents/${id}/pages`, { cookie: admin, body: { batch: 0, pages: [{ p: 1, text }] } });
+    return (await call('POST', `/api/documents/${id}/finalize`, { cookie: admin, body: { parts: 1, pageCount: 1 } })).data.doc;
+  };
+  const r1 = (await call('POST', `/api/library/${std.id}/revisions`, { cookie: admin, body: { date: '2022-03-28' } })).data.revision;
+  const old = await libUpload(r1.id, '26 05 33 Raceway_20220328.pdf', 'Pull box gauge: 14 gauge steel under the 2022 Yale standard.');
+  const r2 = (await call('POST', `/api/library/${std.id}/revisions`, { cookie: admin, body: { date: '2026-01-01' } })).data.revision;
+  const fresh = await libUpload(r2.id, '26 05 33 Raceway_20260101.pdf', 'Pull box gauge: 12 gauge steel under the 2026 Yale standard.');
+  assert.notEqual(old.id, fresh.id);
+
+  const proj = (await call('POST', '/api/projects', { cookie: admin, body: { name: 'Awarded 2022', bidDate: '2022-06-01', awardDate: '2022-09-15' } })).data.project;
+  await call('PUT', `/api/projects/${proj.id}/standards`, { cookie: admin, body: { standardId: std.id, revisionId: r1.id, basis: 'award' } });
+  const contract = await upload(admin, proj.id, 'Contract Exhibit B.pdf', [{ p: 1, text: 'Pull box gauge: the contractor shall furnish dual handle pistol grip band saws.' }], 'contract');
+  assert.equal(contract.kind, 'contract');
+  const other = (await call('POST', '/api/projects', { cookie: admin, body: { name: 'Elsewhere', shared: true } })).data.project;
+  await upload(admin, other.id, 'Elsewhere Contract.pdf', [{ p: 1, text: 'Pull box gauge: secret terms of another job.' }], 'contract');
+
+  // project only: the bound revision and this project's contract, nothing else
+  let chat = (await call('POST', `/api/projects/${proj.id}/chats`, { cookie: admin, body: { useArchive: false } })).data.chat;
+  claudeCalls = [];
+  await ask(chat.id, admin, 'pull box gauge?');
+  let seen = claudeCalls[1].messages[2].content[0].content;
+  assert.match(seen, new RegExp(`\\[doc ${old.id} \\| OTHER SPEC \\|[^\\]]*bound revision: Yale Standards, revision 2022-03-28`));
+  assert.match(seen, new RegExp(`\\[doc ${contract.id} \\| CONTRACT \\|`));
+  assert.ok(!seen.includes(fresh.id), 'the 2026 revision is not read');
+  assert.ok(!seen.includes('secret terms'), 'another job contract is never read');
+  const sys = claudeCalls[0].system.map((b) => b.text).join('\n');
+  assert.match(sys, /bound to revision 2022-03-28/);
+  assert.match(sys, /in effect on the award date/);
+  assert.match(sys, /Newer revision in the Library: 2026-01-01/);
+  assert.match(sys, /Award date: 2022-09-15/);
+
+  // archive on: the newer revision appears, clearly not this project's
+  chat = (await call('POST', `/api/projects/${proj.id}/chats`, { cookie: admin, body: { useArchive: true } })).data.chat;
+  claudeCalls = [];
+  await ask(chat.id, admin, 'pull box gauge?');
+  seen = claudeCalls[1].messages[2].content[0].content;
+  assert.match(seen, new RegExp(`\\[doc ${fresh.id} \\| OTHER SPEC \\|[^\\]]*NOT this project's revision \\(this project is bound to 2022-03-28\\)`));
+  assert.ok(!seen.includes('secret terms'), 'another job contract stays private even with the archive on');
+
+  // ticking a bound document off removes it from this project's reading, not from the Library
+  await call('PATCH', `/api/projects/${proj.id}/standards/${std.id}/documents`, { cookie: admin, body: { enabled: false, ids: [old.id] } });
+  chat = (await call('POST', `/api/projects/${proj.id}/chats`, { cookie: admin, body: { useArchive: false } })).data.chat;
+  claudeCalls = [];
+  await ask(chat.id, admin, 'pull box gauge?');
+  seen = claudeCalls[1].messages[2].content[0].content;
+  assert.ok(!seen.includes(old.id));
+  assert.equal((await call('GET', `/api/documents/${old.id}`, { cookie: admin })).status, 200);
+
+  for (const id of [proj.id, other.id]) await call('DELETE', `/api/projects/${id}`, { cookie: admin });
+  await call('DELETE', `/api/projects/${proj.id}/standards/${std.id}`, { cookie: admin });
+  await call('DELETE', `/api/library/${std.id}`, { cookie: admin });
 });
 
 test('cannot remove or disable the last admin', async () => {

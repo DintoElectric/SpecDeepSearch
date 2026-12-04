@@ -75,6 +75,31 @@ export const api = {
   updateHistory: (projectId, id, body) => request('PATCH', `/history/${projectId}/${id}`, { body }),
   deleteHistory: (projectId, id) => request('DELETE', `/history/${projectId}/${id}`),
 
+  // library: company standards with dated revisions
+  library: () => request('GET', '/library'),
+  createStandard: (body) => request('POST', '/library', { body }),
+  standard: (id, projectId) => request('GET', `/library/${id}${projectId ? `?project=${enc(projectId)}` : ''}`),
+  updateStandard: (id, body) => request('PATCH', `/library/${id}`, { body }),
+  deleteStandard: (id) => request('DELETE', `/library/${id}`),
+  addRevision: (id, body) => request('POST', `/library/${id}/revisions`, { body }),
+  updateRevision: (id, rid, body) => request('PATCH', `/library/${id}/revisions/${rid}`, { body }),
+  deleteRevision: (id, rid) => request('DELETE', `/library/${id}/revisions/${rid}`),
+  compareRevisions: (id, a, b) => request('GET', `/library/${id}/compare?a=${enc(a)}&b=${enc(b)}`),
+  createLibraryDoc: (id, rid, body) => request('POST', `/library/${id}/revisions/${rid}/documents`, { body }),
+  removeFromRevision: (id, rid, docId) => request('DELETE', `/library/${id}/revisions/${rid}/documents/${docId}`),
+  checkStandard: (id) => request('POST', `/library/${id}/check`, { body: {} }),
+  recordCheck: (id, body) => request('POST', `/library/${id}/check/manual`, { body }),
+  acknowledgeCheck: (id, body) => request('POST', `/library/${id}/check/ack`, { body }),
+  pinStandard: (projectId, body) => request('PUT', `/projects/${projectId}/standards`, { body }),
+  unpinStandard: (projectId, standardId) => request('DELETE', `/projects/${projectId}/standards/${standardId}`),
+  setStandardDocsEnabled: (projectId, standardId, body) => request('PATCH', `/projects/${projectId}/standards/${standardId}/documents`, { body }),
+
+  // admin cleanup
+  backfillHashes: () => request('POST', '/admin/hashes', { body: {} }),
+  duplicates: () => request('GET', '/admin/duplicates'),
+  removeDuplicates: (body) => request('POST', '/admin/duplicates/remove', { body }),
+  adoptIntoLibrary: (body) => request('POST', '/admin/library/adopt', { body }),
+
   hub: () => request('GET', '/admin/hub'),
   hubTest: () => request('POST', '/admin/hub/test', { body: {} }),
   hubBackfill: (offset) => request('POST', '/admin/hub/backfill', { body: { offset } }),

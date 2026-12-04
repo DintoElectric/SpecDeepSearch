@@ -6,6 +6,7 @@ import { outcomeDialog, VERDICT } from './history.js';
 import { projectBar } from './projectbar.js';
 
 const SUGGESTIONS = [
+  'What does the contract require us to provide (tools, equipment, procedures)?',
   'What are the submittal requirements in these specs?',
   'What conduit types and minimum sizes are allowed?',
   'Summarize the grounding and bonding requirements.',
@@ -26,11 +27,11 @@ const GROUPS = {
   conflict_scan: { tab: 'setup', label: 'Conflict scans', newLabel: 'New scan', newHref: (id) => `#/p/${id}/setup` },
 };
 
-const docTitle = (d) => (d ? `${d.title}${d.kind === 'other' ? ' (other spec)' : d.kind === 'submittal' ? ' (submittal)' : ''}` : '');
+const docTitle = (d) => (d ? `${d.title}${d.kind === 'other' ? ' (other spec)' : d.kind === 'submittal' ? ' (submittal)' : d.kind === 'contract' ? ' (contract)' : ''}` : '');
 
 function eventLabel(ev) {
   if (ev.type === 'search') {
-    const where = [ev.kind === 'submittal' ? 'the submittal' : ev.kind === 'other' ? 'other specs' : ev.kind === 'project' ? 'project specs' : '', ev.scope === 'all' ? 'all documents' : ''].filter(Boolean).join(', ');
+    const where = [ev.kind === 'submittal' ? 'the submittal' : ev.kind === 'other' ? 'other specs' : ev.kind === 'project' ? 'project specs' : ev.kind === 'contract' ? 'contract documents' : '', ev.scope === 'all' ? 'all documents' : ''].filter(Boolean).join(', ');
     return `Searched "${ev.query}"${where ? ` (${where})` : ''} — ${ev.hits} passage${ev.hits === 1 ? '' : 's'}`;
   }
   if (ev.type === 'read') return `Read ${ev.doc}, page ${ev.pages}`;
@@ -44,10 +45,11 @@ export async function chatView(el, ctx, projectId, chatId) {
   el.className = 'page';
   fill(el, h('p', { class: 'muted' }, spinner(), ' Loading chat…'));
 
-  let project, chats, chat, documents, archiveDocs;
+  let project, chats, chat, documents, archiveDocs, standards;
   try {
     const [p, c, a] = await Promise.all([api.project(projectId), chatId ? api.chat(chatId) : null, api.archiveDocs()]);
     ({ project, chats, documents } = p);
+    standards = p.standards || [];
     chat = c ? c.chat : { id: null, mode: 'chat', title: 'New chat', useArchive: true, model: ctx.state.config.defaultModel, messages: [], pending: null };
     archiveDocs = a.documents;
   } catch (e) {
@@ -57,21 +59,23 @@ export async function chatView(el, ctx, projectId, chatId) {
   chat.mode = chat.mode || 'chat';
   const group = GROUPS[chat.mode] || GROUPS.chat;
   const docMap = new Map(archiveDocs.map((d) => [d.id, d]));
-  // Submittals are not in the archive; add this project's so their citations open.
-  for (const d of documents) if (d.kind === 'submittal') docMap.set(d.id, d);
+  // Submittals and contract documents are not in the archive; add this project's so their citations open.
+  for (const d of documents) if (d.kind === 'submittal' || d.kind === 'contract') docMap.set(d.id, d);
   let running = false;
   let stopRequested = false;
   let creating = ''; // the first question of a new chat while the chat is being made
 
   // How many of this project's specs the chat reads (ticked on Project setup).
   function scope() {
-    const specs = documents.filter((d) => d.kind !== 'submittal' && d.status === 'ready');
-    return { total: specs.length, on: specs.filter((d) => d.enabled !== false).length };
+    const specs = documents.filter((d) => (d.kind === 'project' || d.kind === 'other') && d.status === 'ready');
+    const bound = standards.flatMap((p) => (p.docs || []).map((d) => ({ ...d, enabled: !(p.off || []).includes(d.id) })));
+    const contracts = documents.filter((d) => d.kind === 'contract' && d.status === 'ready').length;
+    return { total: specs.length + bound.length, on: specs.filter((d) => d.enabled !== false).length + bound.filter((d) => d.enabled).length, contracts };
   }
   function scopeChip() {
-    const { total, on } = scope();
+    const { total, on, contracts } = scope();
     return h('a', { class: `scope-chip${total && !on ? ' none' : ''}`, href: `#/p/${projectId}/setup`, title: 'Choose which specs this project reads' },
-      total ? `${on} of ${total} specs in use` : 'No specs yet', ' · ', h('span', {}, 'change'));
+      total ? `${on} of ${total} specs in use${contracts ? ` + ${contracts} contract doc${contracts === 1 ? '' : 's'}` : ''}` : 'No specs yet', ' · ', h('span', {}, 'change'));
   }
 
   // ---- left rail ----
