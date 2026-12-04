@@ -161,7 +161,17 @@ On **Project setup**, **Scan for conflicts** compares the ticked Other specs wit
 
 ### Dinto Technologies Hub feed (optional)
 
-Set `HUB_FEED_URL` and `HUB_API_KEY` in Netlify and redeploy, and the app sends its activity to the Hub as it happens. Admin > *Dinto Technologies Hub feed* shows the status, **Send a test event**, and **Send everything so far** (backfills all history). A failed delivery never affects the app; it is shown on that card.
+The Hub (github.com/DintoElectric/TechHub) has a receiver at `/api/feed` and an **Activity** widget in its sidebar. To connect:
+
+1. Make a key: any random string of 16 or more characters.
+2. In the **Hub's** Netlify site, add the environment variable `HUB_API_KEY` = the key.
+3. In **this app's** Netlify site, add `HUB_FEED_URL` = `https://<your Hub site>/api/feed` and `HUB_API_KEY` = the same key.
+4. Redeploy both sites (Netlify > Deploys > Trigger deploy).
+5. Here: Admin > *Dinto Technologies Hub feed* > **Send a test event**, then **Send everything so far**.
+
+From then on the app sends its activity to the Hub as it happens. The card shows the status; a failed delivery never affects the app and is shown there. The Hub side is described in the Hub repository's `ACTIVITY_FEED.md`.
+
+**What is sent:** every question, submittal pre-review, RFI check and conflict scan (the question and the answer text), recorded outcomes, project and other spec details (file name, type, pages, project), and Library activity (new standards, revisions, pins, update alerts). **Never** the files themselves. **Submittals and contract documents are private to their project and are never announced to the Hub.** Questions asked in private projects are in the feed, just as they are in the History page; by default the Hub shows the feed to its admins only.
 
 Each request is a `POST` of JSON with `Authorization: Bearer <key>` and `x-api-key: <key>`:
 
@@ -183,7 +193,7 @@ Each request is a `POST` of JSON with `Authorization: Bearer <key>` and `x-api-k
 }
 ```
 
-Events: `history.created` and `history.updated` (a question, review, RFI or scan, and later its recorded outcome), `document.created` (file name, type, pages, project; **never the file's contents**), and `hub.test`. `id` is stable, so the Hub can ignore repeats. Whoever builds the Hub endpoint should accept this shape; the details are in `netlify/lib/feed.mjs`.
+Events: `history.created` and `history.updated` (a question, review, RFI or scan, and later its recorded outcome), `document.created` (project and other specs: file name, type, pages, project), `standard.created`, `standard.revision_added`, `project.standard_pinned`, `standard.checked`, `standard.update_detected`, `standard.check_failed`, and `hub.test`. `id` is stable, so the Hub ignores repeats (running *Send everything so far* twice is safe). The details are in `netlify/lib/feed.mjs`.
 
 ## 4. How it works
 

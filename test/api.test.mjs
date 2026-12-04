@@ -569,8 +569,12 @@ test('Hub feed: events are posted with the key, failures never break the app, ba
     const extra = await upload(admin, camera.oml.id, '28 20 00 Access Control.pdf', [{ p: 1, text: 'Card readers shall be OSDP.' }]);
     const chat = (await call('POST', `/api/projects/${camera.oml.id}/chats`, { cookie: admin, body: { useArchive: false } })).data.chat;
     await ask(chat.id, admin, 'What gauge for pull boxes?');
+    // contract documents and submittals are private to their project: the Hub never hears about them
+    await upload(admin, camera.oml.id, 'Hub Private Contract.pdf', [{ p: 1, text: 'Private contract terms.' }], 'contract');
+    await upload(admin, camera.oml.id, 'Hub Private Submittal.pdf', [{ p: 1, text: 'Private submittal data.' }], 'submittal');
     const events = received.flatMap((r) => r.body.events);
     assert.ok(events.some((e) => e.event === 'document.created' && e.data.id === extra.id && e.data.kind === 'project'));
+    assert.ok(!JSON.stringify(events).includes('Hub Private'), 'private documents are not announced');
     assert.ok(events.some((e) => e.event === 'history.created' && /gauge for pull boxes/.test(e.data.title)));
     const first = received[0];
     assert.equal(first.headers.authorization, 'Bearer hub-key-123');
@@ -596,6 +600,8 @@ test('Hub feed: events are posted with the key, failures never break the app, ba
     const sent = received.flatMap((r) => r.body.events);
     assert.equal(sent.length, bf.total);
     assert.ok(sent.some((e) => e.event === 'document.created') && sent.some((e) => e.event === 'history.created'));
+    assert.ok(!JSON.stringify(sent).includes('Hub Private'), 'backfill leaves private documents out too');
+    assert.ok(sent.every((e) => e.event !== 'document.created' || ['project', 'other'].includes(e.data.kind)));
     assert.ok(received.every((r) => r.body.events.length <= 25));
 
     // a failing Hub never breaks answering; the failure is recorded for the Admin page

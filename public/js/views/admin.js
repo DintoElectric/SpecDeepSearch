@@ -98,6 +98,7 @@ export async function adminView(el, ctx) {
 
   // ---- Tech Hub feed ----
   const hubBody = h('div', {});
+  const msg = h('small', { class: 'muted block', style: 'margin-top:0.5rem' }); // kept across redraws so a result stays on screen
   async function drawHub() {
     let hub;
     try {
@@ -107,7 +108,6 @@ export async function adminView(el, ctx) {
       return;
     }
     const st = hub.status || {};
-    const msg = h('small', { class: 'muted block', style: 'margin-top:0.5rem' });
     const test = h('button', { class: 'btn small', type: 'button', onclick: async () => {
       msg.textContent = 'Sending…';
       try {
@@ -139,7 +139,7 @@ export async function adminView(el, ctx) {
         st.lastErrorAt ? h('span', { class: 'badge warn' }, `Last problem ${timeAgo(st.lastErrorAt)}: ${st.lastError}`) : null),
       hub.configured
         ? h('div', { class: 'row', style: 'margin-top:0.7rem' }, test, backfill)
-        : h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Set HUB_FEED_URL and HUB_API_KEY in the Netlify environment variables to send document details, questions, reviews, RFIs and recorded outcomes to the Dinto Technologies Hub. Spec file contents are never sent.'),
+        : h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Set HUB_FEED_URL (the Hub address plus /api/feed) and HUB_API_KEY (the same key the Hub has) in the Netlify environment variables, then redeploy, to send questions, reviews, RFIs, recorded outcomes, spec details and Library activity to the Dinto Technologies Hub. File contents are never sent, and submittals and contract documents are not announced at all.'),
       msg);
   }
 

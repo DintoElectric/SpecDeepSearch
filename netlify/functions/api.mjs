@@ -419,7 +419,8 @@ route('POST', '/api/documents/:id/finalize', async ({ req, user, params }) => {
     await saveDoc(doc);
   }
   const proj = await getProject(doc.projectId);
-  emit([makeEvent('document.created', docMeta(doc, proj?.name || ''), { actor: user, project: proj })]);
+  // Submittals and contract documents are private to their project, so they are never announced to the Hub.
+  if (!isPrivateKind(kindOf(doc))) emit([makeEvent('document.created', docMeta(doc, proj?.name || ''), { actor: user, project: proj })]);
   return { doc, replaced };
 });
 
@@ -734,7 +735,7 @@ route('POST', '/api/admin/hub/backfill', async ({ req, user }) => {
   const [docs, projects, entries] = await Promise.all([listDocs({ readyOnly: true }), listProjects(), everyEntry()]);
   const names = new Map(projects.map((p) => [p.id, p]));
   const all = [
-    ...docs.map((d) => makeEvent('document.created', docMeta(d, names.get(d.projectId)?.name || ''), { actor: null, project: names.get(d.projectId) || null, at: d.createdAt })),
+    ...docs.filter((d) => !isPrivateKind(kindOf(d))).map((d) => makeEvent('document.created', docMeta(d, names.get(d.projectId)?.name || ''), { actor: null, project: names.get(d.projectId) || null, at: d.createdAt })),
     ...entries.map((e) => makeEvent('history.created', e, { project: { id: e.projectId, name: e.projectName }, at: e.createdAt })),
   ];
   let offset = Math.max(0, Number(b.offset) || 0);
