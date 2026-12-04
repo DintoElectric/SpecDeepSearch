@@ -158,10 +158,10 @@ function splitPlainText(text) {
  * Process and upload one file. onStatus({ phase, label, done, total }) drives the progress UI.
  * Resolves with the finished document; on failure the half-made document is removed.
  */
-export async function ingestFile(file, projectId, { onStatus = () => {}, signal } = {}) {
+export async function ingestFile(file, projectId, { kind = 'project', onStatus = () => {}, signal } = {}) {
   const ext = (file.name.match(/\.[^.]+$/) || [''])[0].toLowerCase();
   onStatus({ phase: 'start', label: 'Starting…' });
-  const { doc, partSize } = await api.createDoc(projectId, { filename: file.name, size: file.size });
+  const { doc, partSize } = await api.createDoc(projectId, { filename: file.name, size: file.size, kind });
 
   try {
     // Start sending the original right away; text extraction happens while it uploads.

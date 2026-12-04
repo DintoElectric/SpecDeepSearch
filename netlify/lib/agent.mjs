@@ -3,7 +3,7 @@
 // The browser keeps calling until the turn is done. Doing it one round per request keeps
 // every request well inside Netlify's synchronous function time limit.
 import { callClaude, CHAT_MODELS, chatEffort, defaultChatModel } from './claude.mjs';
-import { listDocs, listProjects, loadBundles, loadIndex, saveChat } from './data.mjs';
+import { kindOf, listDocs, listProjects, loadBundles, loadIndex, saveChat } from './data.mjs';
 import { excerpt, searchBundles } from './search.mjs';
 import { newId } from './http.mjs';
 
@@ -15,8 +15,9 @@ const SYSTEM = `You are Spec Deep Search, a research assistant for an electrical
 How to work
 - Always search before answering. Plan several queries: product or category terms, CSI section numbers, synonyms (for example "pull box" / "junction box", "gauge" / "thickness"), and the exact values you expect to find.
 - Use read_pages when a hit is relevant but cut off, or when you need a whole table, list or PART (for example "PART 2 - PRODUCTS").
+- Documents come in two kinds. PROJECT SPEC = the specifications for the job itself (what the contractor must build to). OTHER SPEC = reference material uploaded alongside it, such as an owner's design standards, company standards or guidelines. Every tool result labels each document with its kind. When asked what the project requires, answer from project specs and use other specs only as labeled reference. When asked about a standard, guideline or "other spec", answer from other specs. Never present an other spec as a project requirement or the reverse, and always say which kind each cited source is.
 - Search this project's documents first. When the company archive is enabled, documents from other projects can also be found; their results are labeled with the project name. Treat those as precedent or reference, not as requirements of this project, and say so.
-- For comparisons (owner standard vs. project spec, or two sections) search each side separately, then report where they agree, conflict, or where one is silent. Say "not found" only after at least two differently worded searches.
+- For comparisons (other spec / owner standard vs. project spec, or two sections) search each side separately, using the kind filter, then report where they agree, conflict, or where one is silent. Say "not found" only after at least two differently worded searches.
 
 Answer format
 - Lead with the direct answer, then the supporting detail. Use short bullets or a table for comparisons. Keep it concise.
@@ -37,6 +38,7 @@ const TOOLS = [
         query: { type: 'string', description: 'Search words, e.g. "pull box steel gauge" or "voltage drop feeders branch circuits".' },
         section: { type: 'string', description: 'Optional CSI section filter such as "26 05 33"; limits results to documents whose title or section matches.' },
         scope: { type: 'string', enum: ['project', 'all'], description: '"project" = this project only. "all" = also the company archive (only if enabled for this chat). Default "all" when the archive is enabled.' },
+        kind: { type: 'string', enum: ['project', 'other', 'any'], description: '"project" = project specs only, "other" = other specs (owner standards, guidelines, reference) only, "any" = both (default).' },
         limit: { type: 'integer', description: 'Number of passages to return (1-15, default 8).' },
       },
       required: ['query'],
@@ -63,6 +65,7 @@ const TOOLS = [
       properties: {
         filter: { type: 'string', description: 'Optional words to filter by title, section or project name.' },
         scope: { type: 'string', enum: ['project', 'all'] },
+        kind: { type: 'string', enum: ['project', 'other', 'any'], description: 'Limit to project specs or other specs. Default "any".' },
       },
     },
   },
@@ -76,9 +79,12 @@ async function scopeDocs(chat, requested) {
   return { docs, useAll };
 }
 
+const KIND_LABEL = { project: 'PROJECT SPEC', other: 'OTHER SPEC' };
+const wantKind = (k) => (k === 'project' || k === 'other' ? k : null);
+
 function label(doc, chat, projectNames) {
   const where = doc.projectId === chat.projectId ? 'this project' : `archive: ${projectNames.get(doc.projectId) || 'other project'}`;
-  return `[doc ${doc.id} | ${doc.title}${doc.section ? ` (${doc.section})` : ''} | ${where}]`;
+  return `[doc ${doc.id} | ${KIND_LABEL[kindOf(doc)]} | ${doc.title}${doc.section ? ` (${doc.section})` : ''} | ${where}]`;
 }
 
 async function runTool(block, chat, ctx) {
@@ -88,19 +94,21 @@ async function runTool(block, chat, ctx) {
       const query = String(input.query || '').trim();
       if (!query) return { text: 'Error: query is empty.', error: true };
       let { docs, useAll } = await scopeDocs(chat, input.scope);
+      const kind = wantKind(input.kind);
+      if (kind) docs = docs.filter((d) => kindOf(d) === kind);
       if (input.section) {
         const want = digits(input.section);
         const words = String(input.section).toLowerCase();
         docs = docs.filter((d) => (want && digits(`${d.section} ${d.title} ${d.filename}`).includes(want)) || `${d.title} ${d.filename}`.toLowerCase().includes(words));
       }
       if (!docs.length) {
-        ctx.events.push({ type: 'search', query, scope: useAll ? 'all' : 'project', hits: 0 });
-        return { text: 'No documents are available in that scope. Ask the user to upload specifications.' };
+        ctx.events.push({ type: 'search', query, scope: useAll ? 'all' : 'project', kind, hits: 0 });
+        return { text: kind ? `No ${KIND_LABEL[kind].toLowerCase()}s are available in that scope. Try kind "any", or ask the user to upload them.` : 'No documents are available in that scope. Ask the user to upload specifications.' };
       }
       const bundles = await loadBundles(docs);
       const k = Math.min(15, Math.max(1, Number(input.limit) || 8));
       const hits = searchBundles(bundles, query, { k, boostProjectId: chat.projectId });
-      ctx.events.push({ type: 'search', query, scope: useAll ? 'all' : 'project', hits: hits.length });
+      ctx.events.push({ type: 'search', query, scope: useAll ? 'all' : 'project', kind, hits: hits.length });
       if (!hits.length) return { text: `No passages matched "${query}" in ${docs.length} document(s). Try different words, synonyms or a section number.` };
       const lines = [`${hits.length} passage(s) for "${query}" across ${docs.length} document(s):`, ''];
       for (const h of hits) {
@@ -131,6 +139,8 @@ async function runTool(block, chat, ctx) {
 
     if (block.name === 'list_documents') {
       let { docs } = await scopeDocs(chat, input.scope);
+      const lk = wantKind(input.kind);
+      if (lk) docs = docs.filter((d) => kindOf(d) === lk);
       const f = String(input.filter || '').toLowerCase().trim();
       if (f) docs = docs.filter((d) => `${d.title} ${d.section} ${ctx.projectNames.get(d.projectId) || ''}`.toLowerCase().includes(f));
       ctx.events.push({ type: 'list', count: docs.length });

@@ -6,7 +6,7 @@ import {
 import { CHAT_MODELS, defaultChatModel, ocrImage, ocrModel } from '../lib/claude.mjs';
 import {
   canAccessProject, clearFailures, clearTempPages, countParts, deleteChat, deleteDoc, deleteProjectCascade,
-  deleteUser, getChat, getDoc, getFailures, getPart, getProject, getUser, getUserByName, listChats, listDocs,
+  deleteUser, kindOf, normalizeKind, getChat, getDoc, getFailures, getPart, getProject, getUser, getUserByName, listChats, listDocs,
   listProjects, listUsers, loadBundles, loadIndex, putPart, putTempPages, saveChat, saveDoc, saveIndex,
   saveProject, saveUser, setFailures, takeTempPages, userCount,
 } from '../lib/data.mjs';
@@ -261,7 +261,7 @@ route('POST', '/api/projects', async ({ req, user }) => {
 route('GET', '/api/projects/:id', async ({ user, params }) => {
   const project = await requireProject(user, params.id);
   const [documents, chats] = await Promise.all([listDocs({ projectId: project.id }), listChats(project.id)]);
-  return { project, documents, chats };
+  return { project, documents: documents.map((d) => ({ ...d, kind: kindOf(d) })), chats };
 });
 
 route('PATCH', '/api/projects/:id', async ({ req, user, params }) => {
@@ -295,6 +295,7 @@ route('POST', '/api/projects/:id/documents', async ({ req, user, params }) => {
   const doc = {
     id: newId(), projectId: project.id, ownerId: user.id, ownerName: user.displayName,
     filename, ext, title: cleanTitle(base), section: guessSection(base), size,
+    kind: normalizeKind(b.kind),
     pages: 0, parts: 0, ocrPages: 0, status: 'uploading', createdAt: Date.now(),
   };
   await saveDoc(doc);
@@ -380,7 +381,7 @@ route('GET', '/api/documents/:id/pages/:p', async ({ params }) => {
   const project = await getProject(doc.projectId);
   return {
     p, total: doc.pages, text: page?.text || '', ocr: !!page?.ocr,
-    doc: { id: doc.id, title: doc.title, section: doc.section, filename: doc.filename, parts: doc.parts, ext: doc.ext, projectName: project?.name || '' },
+    doc: { id: doc.id, title: doc.title, section: doc.section, kind: kindOf(doc), filename: doc.filename, parts: doc.parts, ext: doc.ext, projectName: project?.name || '' },
   };
 });
 
@@ -398,8 +399,9 @@ route('PATCH', '/api/documents/:id', async ({ req, user, params }) => {
   const b = await readJson(req, 10_000);
   if (b.title !== undefined) doc.title = clean(b.title, 160) || doc.title;
   if (b.section !== undefined) doc.section = clean(b.section, 20);
+  if (b.kind !== undefined) doc.kind = normalizeKind(b.kind);
   await saveDoc(doc);
-  return { doc };
+  return { doc: { ...doc, kind: kindOf(doc) } };
 });
 
 route('DELETE', '/api/documents/:id', async ({ user, params }) => {
@@ -416,7 +418,7 @@ route('GET', '/api/archive/documents', async () => {
   const names = new Map(projects.map((p) => [p.id, p.name]));
   return {
     documents: docs.map((d) => ({
-      id: d.id, title: d.title, section: d.section, filename: d.filename, pages: d.pages, ocrPages: d.ocrPages,
+      id: d.id, title: d.title, section: d.section, filename: d.filename, pages: d.pages, ocrPages: d.ocrPages, kind: kindOf(d),
       projectId: d.projectId, projectName: names.get(d.projectId) || '', ownerName: d.ownerName, createdAt: d.createdAt,
     })),
   };
@@ -427,14 +429,16 @@ route('GET', '/api/archive/search', async ({ url }) => {
   if (!q) return { results: [], searched: 0 };
   const limit = Math.min(30, Math.max(1, Number(url.searchParams.get('limit')) || 20));
   const projectFilter = url.searchParams.get('project');
-  const [docs, projects] = await Promise.all([listDocs({ readyOnly: true, projectId: projectFilter || null }), listProjects()]);
+  const kindParam = url.searchParams.get('kind');
+  const kindFilter = kindParam === 'project' || kindParam === 'other' ? kindParam : null;
+  const [docs, projects] = await Promise.all([listDocs({ readyOnly: true, projectId: projectFilter || null, kind: kindFilter }), listProjects()]);
   const names = new Map(projects.map((p) => [p.id, p.name]));
   const bundles = await loadBundles(docs);
   const hits = searchBundles(bundles, q, { k: limit });
   return {
     searched: docs.length,
     results: hits.map((h) => ({
-      docId: h.doc.id, title: h.doc.title, section: h.doc.section, projectId: h.doc.projectId,
+      docId: h.doc.id, title: h.doc.title, section: h.doc.section, projectId: h.doc.projectId, kind: kindOf(h.doc),
       projectName: names.get(h.doc.projectId) || '', page: h.p, score: Math.round(h.score * 100) / 100,
       snippet: excerpt(h.text, q, 420),
     })),

@@ -61,7 +61,7 @@ export const api = {
   deleteDoc: (id) => request('DELETE', `/documents/${id}`),
 
   archiveDocs: () => request('GET', '/archive/documents'),
-  archiveSearch: (q, project) => request('GET', `/archive/search?q=${enc(q)}${project ? `&project=${enc(project)}` : ''}`),
+  archiveSearch: (q, { project, kind } = {}) => request('GET', `/archive/search?q=${enc(q)}${project ? `&project=${enc(project)}` : ''}${kind ? `&kind=${enc(kind)}` : ''}`),
 
   createChat: (projectId, body = {}) => request('POST', `/projects/${projectId}/chats`, { body }),
   chat: (id) => request('GET', `/chats/${id}`),

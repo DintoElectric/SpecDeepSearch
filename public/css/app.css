@@ -246,3 +246,9 @@ mark { background: color-mix(in srgb, var(--accent) 35%, transparent); color: in
 .toast { background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--accent); padding: 0.6rem 0.9rem; border-radius: 8px; box-shadow: var(--shadow); max-width: 360px; }
 .toast.bad { border-left-color: var(--bad); }
 .toast.good { border-left-color: var(--good); }
+
+/* project page: two spec sections (project specs / other specs) */
+.spec-section + .spec-section { margin-top: 1.4rem; padding-top: 1.2rem; border-top: 1px solid var(--line); }
+.spec-section h3 { margin: 0; font-size: 1rem; }
+.small-text { font-size: 0.86rem; margin: 0.1rem 0 0.6rem; }
+.searchbar select { max-width: 11rem; }

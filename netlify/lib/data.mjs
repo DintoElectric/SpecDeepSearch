@@ -68,10 +68,18 @@ export async function deleteProjectCascade(project) {
 export const getDoc = (id) => docs().getJSON(`d/${id}`);
 export const saveDoc = (d) => docs().setJSON(`d/${d.id}`, d);
 
-export async function listDocs({ projectId = null, readyOnly = false } = {}) {
+// Every document is either a "project" spec (the job's own contract specifications) or an
+// "other" spec (reference material: owner design standards, company guidelines, and so on).
+// Documents saved before this field existed count as project specs.
+export const DOC_KINDS = ['project', 'other'];
+export const kindOf = (d) => (d && d.kind === 'other' ? 'other' : 'project');
+export const normalizeKind = (k) => (DOC_KINDS.includes(k) ? k : 'project');
+
+export async function listDocs({ projectId = null, readyOnly = false, kind = null } = {}) {
   let all = await getAll(docs(), 'd/');
   if (projectId) all = all.filter((d) => d.projectId === projectId);
   if (readyOnly) all = all.filter((d) => d.status === 'ready');
+  if (kind) all = all.filter((d) => kindOf(d) === kind);
   return all.sort((a, b) => String(a.title).localeCompare(String(b.title), undefined, { numeric: true }));
 }
 

@@ -23,21 +23,24 @@ export async function archiveView(el, ctx) {
   const results = h('div', {});
   const list = h('div', { class: 'table-wrap' });
   const filterInput = h('input', { type: 'search', placeholder: 'Filter documents…', 'aria-label': 'Filter documents' });
+  const kindSelect = h('select', { 'aria-label': 'Spec type', onchange: () => { drawList(); if (queryInput.value.trim()) search(); } },
+    h('option', { value: '' }, 'All specs'), h('option', { value: 'project' }, 'Project specs'), h('option', { value: 'other' }, 'Other specs'));
   const queryInput = h('input', { type: 'search', placeholder: 'Search every spec in the company archive…', 'aria-label': 'Search the archive' });
   const pages = documents.reduce((n, d) => n + (d.pages || 0), 0);
 
   function drawList() {
     const f = filterInput.value.toLowerCase().trim();
-    const rows = documents.filter((d) => !f || `${d.title} ${d.section} ${d.projectName} ${d.ownerName}`.toLowerCase().includes(f));
+    const rows = documents.filter((d) => (!kindSelect.value || d.kind === kindSelect.value) && (!f || `${d.title} ${d.section} ${d.projectName} ${d.ownerName}`.toLowerCase().includes(f)));
     clear(list);
     if (!rows.length) {
       list.append(emptyState(documents.length ? 'No matches' : 'The archive is empty', documents.length ? '' : 'Upload specs to a project and they appear here.'));
       return;
     }
     list.append(h('table', {},
-      h('thead', {}, h('tr', {}, h('th', {}, 'Document'), h('th', {}, 'Project'), h('th', {}, 'Pages'), h('th', {}, 'Added by'))),
+      h('thead', {}, h('tr', {}, h('th', {}, 'Document'), h('th', {}, 'Type'), h('th', {}, 'Project'), h('th', {}, 'Pages'), h('th', {}, 'Added by'))),
       h('tbody', {}, rows.map((d) => h('tr', {},
         h('td', {}, h('button', { class: 'doc-title', type: 'button', onclick: () => openViewer({ docId: d.id, page: 1 }) }, d.title)),
+        h('td', {}, d.kind === 'other' ? h('span', { class: 'badge accent' }, 'Other spec') : h('span', { class: 'badge' }, 'Project spec')),
         h('td', {}, h('a', { href: `#/p/${d.projectId}` }, d.projectName || '—')),
         h('td', {}, String(d.pages), d.ocrPages ? h('span', { class: 'badge warn', style: 'margin-left:0.4rem' }, `${d.ocrPages} OCR`) : null),
         h('td', { class: 'muted' }, `${d.ownerName} · ${fmtDate(d.createdAt)}`))))));
@@ -50,7 +53,7 @@ export async function archiveView(el, ctx) {
     if (!q) return;
     results.append(h('p', { class: 'muted' }, spinner(), ' Searching…'));
     try {
-      const { results: hits, searched } = await api.archiveSearch(q);
+      const { results: hits, searched } = await api.archiveSearch(q, { kind: kindSelect.value });
       const terms = queryTerms(q);
       fill(results, h('div', { class: 'card', style: 'margin-bottom:1rem' },
         h('div', { class: 'card-head' }, h('h2', {}, hits.length ? `Top ${hits.length} passages` : 'No matches'), h('small', { class: 'muted' }, `Searched ${searched} document${searched === 1 ? '' : 's'}`)),
@@ -58,7 +61,8 @@ export async function archiveView(el, ctx) {
           h('div', { class: 'meta' },
             h('button', { class: 'doc-title', type: 'button', onclick: () => openViewer({ docId: x.docId, page: x.page, terms }) }, x.title),
             h('span', { class: 'badge' }, `p.${x.page}`),
-            h('span', { class: 'badge accent' }, x.projectName || 'project')),
+            h('span', { class: 'badge accent' }, x.projectName || 'project'),
+            x.kind === 'other' ? h('span', { class: 'badge' }, 'Other spec') : null),
           h('div', { class: 'snippet' }, highlight(x.snippet, terms)))) : h('p', { class: 'muted' }, 'Try different words, a section number, or a product name.')));
     } catch (err) {
       fill(results, errorBox(err.message));
@@ -70,7 +74,7 @@ export async function archiveView(el, ctx) {
     h('div', { class: 'page-head' }, h('div', { class: 'grow' },
       h('h1', {}, 'Company archive'),
       h('p', { class: 'muted' }, `${documents.length} document${documents.length === 1 ? '' : 's'}, ${pages.toLocaleString()} pages, from every project. Chats can draw on all of it.`))),
-    h('form', { class: 'searchbar', onsubmit: search }, queryInput, h('button', { class: 'btn primary', type: 'submit' }, icon('search'), 'Search')),
+    h('form', { class: 'searchbar', onsubmit: search }, queryInput, kindSelect, h('button', { class: 'btn primary', type: 'submit' }, icon('search'), 'Search')),
     results,
     h('section', { class: 'card' }, h('div', { class: 'card-head' }, h('h2', {}, 'All documents'), h('div', { style: 'width:min(340px,100%)' }, filterInput)), list),
   );

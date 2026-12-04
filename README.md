@@ -3,7 +3,7 @@
 A private web app for searching construction specifications with Claude, the same way a Claude Project does, but with your own sign-in, your own projects, and a company-wide archive.
 
 - **Sign-in pages of your own.** Username and password, no public sign-up. An admin adds people.
-- **Projects.** Create a project, upload its spec PDFs, and open as many chats as you like inside it.
+- **Projects.** Create a project, upload its spec PDFs, and open as many chats as you like inside it. Each project has two upload areas: **Project specs** (the job's own specifications) and **Other specs** (reference material such as owner design standards or company guidelines).
 - **Company archive.** Every spec uploaded to any project joins one archive. Each chat can search its own project first and then everything else (a switch in the chat header turns this on or off).
 - **Cited answers.** Claude runs several searches per question, reads the pages it needs, and cites file and page. Click a citation to see the page text, or open the original PDF at that page.
 - **Scanned PDFs work.** Pages with no text layer are read by Claude vision (OCR) while the file uploads.
@@ -65,10 +65,11 @@ git push
 ## 3. Using it
 
 - **Projects.** *Private* projects are listed only for their owner and admins. *Shared* projects can be opened and chatted in by every user. Either way, **uploaded specs join the company archive** and can be found by any signed-in user's chats and archive searches. Deleting a document or project removes it from the archive.
+- **Project specs vs. Other specs.** Drop a file into the box that matches what it is. Chats search both, label every source as a project spec or an other spec, and will not present an other spec as a requirement of the job. Ask things like "Compare the other specs with the project specs on grounding" and Claude searches each kind separately and reports where they agree, conflict, or where one is silent. Wrong box? Click the pencil on a document and change its Type. Specs uploaded before this feature count as project specs.
 - **Uploading.** PDF, TXT, MD and CSV. Keep the browser tab open until the file shows "Ready". Text is read in your browser, so large scanned files take a few minutes (about 3 pages are OCR'd at a time).
 - **Chat.** Ask in plain language. Section numbers and product names help ("26 05 33 pull box gauge"). The *Company archive* switch controls whether other projects are searched. Answers label sources from other projects so they are not mistaken for requirements of the current job.
 - **Verify numbers.** Pages read by OCR carry a warning in the viewer. Use "Open original PDF" to confirm gauges, voltages and ratings before relying on them.
-- **Archive page.** Direct keyword search across everything, plus a list of all documents.
+- **Archive page.** Direct keyword search across everything, plus a list of all documents. A Type menu limits both the search and the list to project specs or other specs.
 
 ## 4. How it works
 

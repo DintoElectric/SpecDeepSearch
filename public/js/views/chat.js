@@ -8,10 +8,16 @@ const SUGGESTIONS = [
   'What conduit types and minimum sizes are allowed?',
   'Summarize the grounding and bonding requirements.',
   'What does the spec say about voltage drop?',
+  'Compare the other specs with the project specs on grounding. Where do they conflict?',
 ];
 
+const docTitle = (d) => (d ? `${d.title}${d.kind === 'other' ? ' (other spec)' : ''}` : '');
+
 function eventLabel(ev) {
-  if (ev.type === 'search') return `Searched "${ev.query}"${ev.scope === 'all' ? ' (all documents)' : ''} — ${ev.hits} passage${ev.hits === 1 ? '' : 's'}`;
+  if (ev.type === 'search') {
+    const where = [ev.kind === 'other' ? 'other specs' : ev.kind === 'project' ? 'project specs' : '', ev.scope === 'all' ? 'all documents' : ''].filter(Boolean).join(', ');
+    return `Searched "${ev.query}"${where ? ` (${where})` : ''} — ${ev.hits} passage${ev.hits === 1 ? '' : 's'}`;
+  }
   if (ev.type === 'read') return `Read ${ev.doc}, page ${ev.pages}`;
   if (ev.type === 'list') return `Listed documents (${ev.count})`;
   return 'Working';
@@ -98,7 +104,7 @@ export async function chatView(el, ctx, projectId, chatId) {
   function sourcesRow(m) {
     if (!m.sources?.length) return null;
     return h('div', { style: 'margin-bottom:0.5rem' }, 'Sources: ', ...m.sources.map((s) =>
-      h('a', { href: '#', class: 'cite', dataset: { doc: s.docId, page: s.page }, title: docMap.get(s.docId)?.title || '' }, citeLabel(docMap.get(s.docId), s.page))));
+      h('a', { href: '#', class: 'cite', dataset: { doc: s.docId, page: s.page }, title: docTitle(docMap.get(s.docId)) }, citeLabel(docMap.get(s.docId), s.page))));
   }
 
   function messageEl(m) {

@@ -5,6 +5,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { kindOf, normalizeKind } from '../netlify/lib/data.mjs';
 
 let fake, api, dataDir, claudeCalls = [];
 
@@ -26,7 +27,7 @@ before(async () => {
       return res.end(JSON.stringify({
         content: [
           { type: 'thinking', thinking: '', signature: 'sig-1' },
-          { type: 'tool_use', id: 'toolu_1', name: 'search_specs', input: { query: 'pull box gauge' } },
+          { type: 'tool_use', id: 'toolu_1', name: 'search_specs', input: { query: 'pull box gauge', ...(JSON.stringify(body.messages).includes('KIND:other') ? { kind: 'other' } : {}) } },
         ],
         stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20 },
       }));
@@ -104,8 +105,8 @@ test('private projects hide from other users until shared', async () => {
   assert.equal((await call('GET', `/api/projects/${projA.id}`, { cookie: member })).status, 200);
 });
 
-async function upload(cookie, projectId, filename, pages) {
-  const created = await call('POST', `/api/projects/${projectId}/documents`, { cookie, body: { filename, size: 1234 } });
+async function upload(cookie, projectId, filename, pages, kind) {
+  const created = await call('POST', `/api/projects/${projectId}/documents`, { cookie, body: { filename, size: 1234, ...(kind ? { kind } : {}) } });
   assert.equal(created.status, 200, JSON.stringify(created.data));
   const { doc } = created.data;
   const put = await call('PUT', `/api/documents/${doc.id}/parts/0`, { cookie, body: Buffer.from('%PDF-fake'), raw: true });
@@ -202,10 +203,79 @@ test('archive toggle controls whether other projects are searched', async () => 
   assert.match(claudeCalls[1].messages[2].content[0].content, /No passages matched|No documents/);
 });
 
+test('kind helpers: unknown or missing kind counts as a project spec', () => {
+  assert.equal(kindOf({}), 'project');
+  assert.equal(kindOf({ kind: 'other' }), 'other');
+  assert.equal(kindOf({ kind: 'junk' }), 'project');
+  assert.equal(normalizeKind('other'), 'other');
+  assert.equal(normalizeKind(undefined), 'project');
+});
+
+test('other specs: stored with a type, filterable in archive search, movable between types', async () => {
+  const other = await upload(admin, projB.id, 'Yale Design Standards.pdf', [
+    { p: 1, text: 'Owner standard: pull boxes shall be 14 gauge stainless steel in wet areas.' },
+  ], 'other');
+  assert.equal(other.kind, 'other');
+  const junk = await upload(admin, projB.id, 'Junk Kind.pdf', [{ p: 1, text: 'Zebra widgets only.' }], 'weird');
+  assert.equal(junk.kind, 'project'); // unknown values fall back to project spec
+
+  const proj = (await call('GET', `/api/projects/${projB.id}`, { cookie: admin })).data;
+  const byTitle = Object.fromEntries(proj.documents.map((d) => [d.title, d.kind]));
+  assert.equal(byTitle['Yale Design Standards'], 'other');
+  assert.equal(byTitle['26 24 04 Panelboards'], 'project');
+
+  const list = (await call('GET', '/api/archive/documents', { cookie: member })).data.documents;
+  assert.equal(list.find((d) => d.id === other.id).kind, 'other');
+
+  const all = (await call('GET', '/api/archive/search?q=pull%20box%20gauge', { cookie: member })).data;
+  assert.ok(all.results.some((r) => r.docId === other.id && r.kind === 'other'));
+  assert.ok(all.results.some((r) => r.docId === docId && r.kind === 'project'));
+  const onlyOther = (await call('GET', '/api/archive/search?q=pull%20box%20gauge&kind=other', { cookie: member })).data;
+  assert.deepEqual(onlyOther.results.map((r) => r.docId), [other.id]);
+  assert.equal(onlyOther.searched, 1);
+  const onlyProject = (await call('GET', '/api/archive/search?q=pull%20box%20gauge&kind=project', { cookie: member })).data;
+  assert.ok(onlyProject.results.length > 0 && onlyProject.results.every((r) => r.kind === 'project'));
+
+  // the page viewer reports the type
+  assert.equal((await call('GET', `/api/documents/${other.id}/pages/1`, { cookie: member })).data.doc.kind, 'other');
+
+  // move to project spec and back; bad values fall back to project spec
+  let moved = (await call('PATCH', `/api/documents/${other.id}`, { cookie: admin, body: { kind: 'project' } })).data.doc;
+  assert.equal(moved.kind, 'project');
+  moved = (await call('PATCH', `/api/documents/${other.id}`, { cookie: admin, body: { kind: 'other' } })).data.doc;
+  assert.equal(moved.kind, 'other');
+  const outsider = await call('PATCH', `/api/documents/${other.id}`, { cookie: member, body: { kind: 'project' } });
+  assert.equal(outsider.status, 403);
+});
+
+test('chat labels each source as a project spec or other spec and can filter by type', async () => {
+  const chat = (await call('POST', `/api/projects/${projB.id}/chats`, { cookie: admin, body: { useArchive: true } })).data.chat;
+  const otherId = (await call('GET', `/api/projects/${projB.id}`, { cookie: admin })).data.documents.find((d) => d.kind === 'other').id;
+
+  claudeCalls = [];
+  const unfiltered = await ask(chat.id, admin, 'pull box gauge?');
+  const labeled = claudeCalls[1].messages[2].content[0].content;
+  assert.match(labeled, /PROJECT SPEC/);
+  assert.match(labeled, /OTHER SPEC/);
+  assert.equal(unfiltered.rounds[0].events[0].kind, null);
+  assert.match(claudeCalls[0].system[0].text, /OTHER SPEC/); // prompt explains the two kinds
+  const props = claudeCalls[0].tools.find((t) => t.name === 'search_specs').input_schema.properties;
+  assert.deepEqual(props.kind.enum, ['project', 'other', 'any']);
+
+  claudeCalls = [];
+  const filtered = await ask(chat.id, admin, 'KIND:other pull box gauge?');
+  const msgs = claudeCalls[1].messages; // earlier Q&A is in the history, so take the last message
+  const only = msgs[msgs.length - 1].content[0].content;
+  assert.match(only, /OTHER SPEC/);
+  assert.doesNotMatch(only, /PROJECT SPEC/);
+  assert.equal(filtered.rounds[0].events[0].kind, 'other');
+  assert.deepEqual(filtered.final.message.sources.map((s) => s.docId), [otherId]);
+});
+
 test('deleting a document removes it from search; project delete cascades', async () => {
   assert.equal((await call('DELETE', `/api/documents/${docId}`, { cookie: member })).status, 200);
   const r = await call('GET', '/api/archive/search?q=pull%20box%20gauge', { cookie: admin });
-  assert.equal(r.data.results.length, 0);
+  assert.ok(!r.data.results.some((x) => x.docId === docId)); // the deleted document is gone (the other spec still matches)
   assert.equal((await call('DELETE', `/api/projects/${projB.id}`, { cookie: admin })).status, 200);
   assert.equal((await call('GET', '/api/archive/documents', { cookie: admin })).data.documents.length, 0);
 });
