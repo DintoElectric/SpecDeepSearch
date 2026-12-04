@@ -24,10 +24,11 @@ export async function setupView(el, ctx, projectId) {
   const me = ctx.state.user;
   const canManage = () => me.role === 'admin' || data.project.ownerId === me.id;
   const sections = {};
-  for (const k of [...SPEC_KINDS, 'contract']) sections[k] = { count: h('small', { class: 'muted', dataset: { count: k } }), table: h('div', {}) };
+  for (const k of [...SPEC_KINDS, 'contract']) sections[k] = { count: h('small', { class: 'muted', dataset: { count: k } }), files: h('small', { class: 'muted' }), table: h('div', {}), addBtn: null };
+  const openFolders = new Set(); // which spec folders are open; kept while the page redraws
   const headEl = h('div', { class: 'setup-head' });
   const summaryEl = h('div', {});
-  const standardsEl = h('div', {});
+  const standardsEls = { project: h('div', {}), other: h('div', {}) };
   const scansEl = h('div', {});
   const scanBtn = h('button', { class: 'btn small primary', type: 'button', onclick: conflictScan }, 'Scan for conflicts');
   const specs = () => data.documents.filter((d) => d.kind === 'project' || d.kind === 'other');
@@ -139,6 +140,11 @@ export async function setupView(el, ctx, projectId) {
       const ready = docs.filter((d) => d.status === 'ready');
       const on = ready.filter((d) => d.enabled !== false).length;
       sections[kind].count.textContent = docs.length ? `${on} of ${ready.length} in use` : '';
+      sections[kind].files.textContent = docs.length ? `${docs.length} file${docs.length === 1 ? '' : 's'}` : 'empty';
+      if (sections[kind].addBtn) {
+        sections[kind].addBtn.disabled = !ready.length;
+        sections[kind].addBtn.title = ready.length ? `Store these ${KINDS[kind].title.toLowerCase()} in the company Library, with a revision date` : `Upload ${KINDS[kind].title.toLowerCase()} first`;
+      }
       fill(sections[kind].table, docsTable({
         docs, kind, selectable: true,
         onToggle: (d, checked) => setEnabled({ ids: [d.id] }, checked),
@@ -158,7 +164,11 @@ export async function setupView(el, ctx, projectId) {
   }
 
   function drawStandards() {
-    fill(standardsEl, standardsBlock({ project: data.project, pins: data.standards, onChanged: standardsChanged }));
+    for (const role of SPEC_KINDS) {
+      const pins = data.standards.filter((p) => (p.role === 'project' ? 'project' : 'other') === role);
+      const block = standardsBlock({ project: data.project, pins, role, onChanged: standardsChanged });
+      fill(standardsEls[role], block ? [h('h4', { style: 'margin:0.2rem 0 0.4rem' }, role === 'project' ? 'Project specs stored in the Library' : 'Standards from the Library'), block] : null);
+    }
   }
 
   // ---- conflict scan ----
@@ -181,20 +191,27 @@ export async function setupView(el, ctx, projectId) {
     }));
   }
 
+  // One folder per kind of spec: closed it is a single line, open it shows the upload box and the files.
+  // "Add to Library" sits under the folder and stores those specs once in the company Library, with a revision date.
   function specSection(kind) {
     const meta = KINDS[kind];
     const isOther = kind === 'other';
+    const folder = h('details', { class: 'folder', dataset: { folder: kind }, open: openFolders.has(kind) || !docsOfKind(data.documents, kind).length },
+      h('summary', {}, icon('folder', 18), h('h3', { class: 'folder-name' }, meta.title), sections[kind].files, h('span', { class: 'grow' }), sections[kind].count),
+      h('div', { class: 'folder-body' },
+        h('p', { class: 'muted small-text', style: 'margin-top:0' }, meta.blurb),
+        uploadZone({ projectId, kind, getDocs: () => data.documents, onUploaded: reload }),
+        h('div', { style: 'margin-top:0.9rem' }, sections[kind].table)));
+    if (folder.open) openFolders.add(kind);
+    folder.addEventListener('toggle', () => { if (folder.open) openFolders.add(kind); else openFolders.delete(kind); });
+    const addBtn = h('button', { class: 'btn small', type: 'button', onclick: () => adoptDialog({ projectId, role: kind, lockProject: true, onDone: render }) }, icon('layers', 14), 'Add to Library');
+    sections[kind].addBtn = addBtn;
     return h('div', { class: 'spec-section', dataset: { kind } },
-      h('div', { class: 'row wrap' },
-        h('h3', { class: 'grow' }, meta.title), sections[kind].count,
-        isOther ? h('button', { class: 'btn small', type: 'button', onclick: () => attachDialog({ project: data.project, onDone: reload }) }, icon('layers', 14), 'Attach from Library') : null,
-        isOther && me.role === 'admin' && docsOfKind(data.documents, 'other').length
-          ? h('button', { class: 'btn small', type: 'button', title: 'Move the reference specs uploaded to this project into a Library standard', onclick: () => adoptDialog({ projectId, onDone: reload }) }, 'Move uploads into the Library') : null),
-      h('p', { class: 'muted small-text' }, meta.blurb),
-      isOther ? h('div', { class: 'std-section' }, h('h4', {}, 'Standards from the Library'), standardsEl) : null,
-      isOther ? h('h4', { style: 'margin:1rem 0 0.4rem' }, 'Files uploaded to this project') : null,
-      uploadZone({ projectId, kind, getDocs: () => data.documents, onUploaded: reload }),
-      h('div', { style: 'margin-top:0.9rem' }, sections[kind].table));
+      folder,
+      h('div', { class: 'folder-actions row wrap' },
+        addBtn,
+        isOther ? h('button', { class: 'btn small', type: 'button', onclick: () => attachDialog({ project: data.project, onDone: reload }) }, icon('layers', 14), 'Attach from Library') : null),
+      h('div', { class: 'std-section' }, standardsEls[kind]));
   }
 
   function drawAll() {

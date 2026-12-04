@@ -5,7 +5,8 @@
 //   revision   { id, date: 'YYYY-MM-DD', label, note, docIds: [...], createdAt, createdBy }
 //   document   an ordinary document with projectId = LIBRARY_ID and standardId; a document that did not
 //              change between two revisions is stored once and listed in both
-//   pin        project.standards = [{ standardId, revisionId, basis: 'bid'|'award'|'manual', chosenAt, chosenBy, off: [docId] }]
+//   pin        project.standards = [{ standardId, revisionId, basis: 'bid'|'award'|'manual', role: 'project'|'other', chosenAt, chosenBy, off: [docId] }]
+//              role = how the project uses the bound files: its own project specs, or other (reference) specs. Missing = other.
 //              A project reads exactly the revision it is pinned to (normally the one in effect when the job was awarded).
 import crypto from 'node:crypto';
 import { HttpError, newId, pool } from './http.mjs';
@@ -272,7 +273,7 @@ export async function pinsOf(project, { withDocs = true } = {}) {
     }
     const newer = sortedRevisions(std).filter((r) => r.date > rev.date);
     out.push({
-      ...pin, standardName: std.name, publisher: std.publisher, revisionDate: rev.date, revisionLabel: revisionLabel(rev),
+      ...pin, role: pinRole(pin), standardName: std.name, publisher: std.publisher, revisionDate: rev.date, revisionLabel: revisionLabel(rev),
       newerRevisions: newer.length, latestRevisionDate: sortedRevisions(std)[0]?.date || rev.date,
       alert: !!std.check?.pending,
       ...(withDocs ? { docs: await docsOfRevision(rev) } : {}),
@@ -396,17 +397,27 @@ export async function removeExtraCopies({ keepId, removeIds }) {
   return removed;
 }
 
+export const pinRole = (pin) => (pin?.role === 'project' ? 'project' : 'other');
+const ROLE_NAME = { project: 'project specs', other: 'other (reference) specs' };
+
 /**
- * Move a project's reference specs ("other") into a revision of a Library standard and bind the project to that revision.
+ * Move a project's specs into a revision of a Library standard and bind the project to that revision.
+ *   role  'other' (reference specs such as an owner standard) or 'project' (the job's own specifications).
+ *         The bound files keep that role for this project: a moved project spec is still read as a requirement of the job.
  * The project's ticks carry over (a spec it had switched off stays off). A spec the Library already holds is merged into it.
  * Returns { moved, merged, replaced, pinned, kept } (kept = the project is already bound to another revision of this standard).
  */
-export async function adoptIntoLibrary({ stdId, revId, project, docs, user, pin = true }) {
+export async function adoptIntoLibrary({ stdId, revId, project, docs, user, pin = true, role = 'other' }) {
+  role = role === 'project' ? 'project' : 'other';
   const std = await getStandard(stdId);
   const rev = std && findRevision(std, revId);
   if (!rev) throw new HttpError(404, 'Revision not found.');
-  const ready = docs.filter((d) => d.status === 'ready' && kindOf(d) === 'other' && d.projectId === project.id);
-  if (!ready.length) throw new HttpError(400, 'Choose at least one reference spec ("other") from this project.');
+  const present = (project.standards || []).find((p) => p.standardId === stdId);
+  if (pin && present && pinRole(present) !== role) {
+    throw new HttpError(400, `This project already uses ${std.name} as ${ROLE_NAME[pinRole(present)]}. Choose a different standard, or a new one, for its ${ROLE_NAME[role]}.`);
+  }
+  const ready = docs.filter((d) => d.status === 'ready' && kindOf(d) === role && d.projectId === project.id);
+  if (!ready.length) throw new HttpError(400, `Choose at least one of this project's ${ROLE_NAME[role]}.`);
   for (const d of ready) {
     if (d.contentHash === undefined) {
       const ix = await loadIndex(d);
@@ -427,7 +438,7 @@ export async function adoptIntoLibrary({ stdId, revId, project, docs, user, pin 
       for (const id of off) offFinal.add(finalIds.get(id) || id);
       project.standards = [
         ...(project.standards || []).filter((p) => p.standardId !== stdId),
-        { standardId: stdId, revisionId: revId, basis: 'manual', chosenAt: Date.now(), chosenBy: user?.displayName || '', off: [...offFinal], note: 'Moved from the project\'s own reference specs' },
+        { standardId: stdId, revisionId: revId, basis: 'manual', role, chosenAt: Date.now(), chosenBy: user?.displayName || '', off: [...offFinal], note: `Moved from the project's own ${ROLE_NAME[role]}` },
       ];
       pinned = true;
     }

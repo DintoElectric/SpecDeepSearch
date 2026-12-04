@@ -4,6 +4,7 @@
 // Who may do what:
 //   - any signed-in user: read the Library, create a standard, add a revision or files to an UNPINNED revision,
 //     pin a standard to a project they can open, record a manual check
+//   - any user who can open a project: move that project's specs (project or other) into a Library revision
 //   - admins only: change a standard's web address / watch list / check interval (the server fetches that address),
 //     delete a standard or revision, change a revision that a project already reads
 import { HttpError } from './http.mjs';
@@ -12,7 +13,7 @@ import {
   updateStandard,
 } from './data.mjs';
 import {
-  addRevision, adoptIntoLibrary, backfillHashes, clampDays, cleanUrl, compareRevisions, createStandard, docsOfRevision, findDuplicateGroups,
+  addRevision, adoptIntoLibrary, pinRole, backfillHashes, clampDays, cleanUrl, compareRevisions, createStandard, docsOfRevision, findDuplicateGroups,
   findRevision, isoDate, pinnedBy, pinsOf, placeInRevision, pruneOrphans, removeExtraCopies, revisionLabel, sortedRevisions, suggestRevisions,
 } from './library.mjs';
 import { acknowledgeUpdate, checkState, recordManualCheck, runCheck } from './standards-check.mjs';
@@ -244,32 +245,51 @@ export function registerLibraryRoutes({ route, readJson, clean, requireProject, 
     return { removed: await removeExtraCopies({ keepId: String(b.keepId), removeIds }) };
   }, { admin: true });
 
-  // Move a project's reference specs into a Library standard's revision and bind the project to it.
-  // Body: { projectId, docIds?, standardId | newStandard: { name, publisher }, revisionId | revisionDate (+ revisionLabel) }
-  route('POST', '/api/admin/library/adopt', async ({ req, user }) => {
-    const b = await readJson(req, 30_000);
-    const project = await getProject(String(b.projectId || ''));
-    if (!project) throw new HttpError(404, 'Project not found.');
-    let std = b.standardId ? await requireStandard(String(b.standardId)) : await createStandard({ name: b.newStandard?.name, publisher: b.newStandard?.publisher }, user);
+  // Move a project's specs ("other" reference specs or the job's own "project" specs) into a Library standard's
+  // revision and bind the project to it. The bound files keep their role for that project.
+  // Body: { docIds?, role: 'project'|'other', standardId | newStandard: { name, publisher }, revisionId | revisionDate (+ revisionLabel) }
+  async function adopt(user, project, b) {
+    const role = b.role === 'project' ? 'project' : 'other';
+    const wanted = Array.isArray(b.docIds) ? new Set(b.docIds.map(String)) : null;
+    const docs = (await listDocs({ projectId: project.id, readyOnly: true })).filter((d) => !wanted || wanted.has(d.id));
+    if (!docs.some((d) => (d.kind || 'project') === role)) throw new HttpError(400, `Choose at least one of this project's ${role === 'project' ? 'project specs' : 'other specs'}.`);
+    const existing = b.standardId ? await requireStandard(String(b.standardId)) : null;
+    const present = existing && (project.standards || []).find((p) => p.standardId === existing.id);
+    if (present && pinRole(present) !== role) {
+      throw new HttpError(400, `This project already uses ${existing.name} as ${pinRole(present) === 'project' ? 'project specs' : 'other (reference) specs'}. Choose a different standard, or a new one.`);
+    }
+    const std = existing || await createStandard({ name: b.newStandard?.name, publisher: b.newStandard?.publisher }, user);
     let rev = b.revisionId ? findRevision(std, String(b.revisionId)) : std.revisions.find((r) => r.date === isoDate(b.revisionDate));
     if (!rev) {
       if (b.revisionId) throw new HttpError(404, 'Revision not found.');
       // a revision made here holds only what was moved in: an older revision's files are not silently carried over
-      rev = await addRevision(std.id, { date: b.revisionDate, label: b.revisionLabel, baseRevisionId: 'none', note: 'Created from the project\'s own copy' }, user);
+      rev = await addRevision(std.id, { date: b.revisionDate, label: b.revisionLabel, baseRevisionId: 'none', note: `Created from the project's own ${role === 'project' ? 'project specs' : 'other specs'}` }, user);
     } else {
       await assertEditable(user, std, rev);
     }
-    const wanted = Array.isArray(b.docIds) ? new Set(b.docIds.map(String)) : null;
-    const docs = (await listDocs({ projectId: project.id, readyOnly: true })).filter((d) => !wanted || wanted.has(d.id));
-    const out = await adoptIntoLibrary({ stdId: std.id, revId: rev.id, project, docs, user, pin: b.pin !== false });
+    const out = await adoptIntoLibrary({ stdId: std.id, revId: rev.id, project, docs, user, pin: b.pin !== false, role });
     project.updatedAt = Date.now();
     await saveProject(project);
     await pruneOrphans(std.id);
     return {
-      standardId: std.id, standardName: (await getStandard(std.id)).name, revisionId: rev.id, revisionDate: rev.date,
+      standardId: std.id, standardName: (await getStandard(std.id)).name, revisionId: rev.id, revisionDate: rev.date, role,
       moved: out.moved.length, merged: out.merged.length, pinned: out.pinned, keptOtherRevision: !!out.kept, replaced: out.replaced.length,
     };
+  }
+
+  // The admin cleanup tools name the project in the body ...
+  route('POST', '/api/admin/library/adopt', async ({ req, user }) => {
+    const b = await readJson(req, 30_000);
+    const project = await getProject(String(b.projectId || ''));
+    if (!project) throw new HttpError(404, 'Project not found.');
+    return adopt(user, project, b);
   }, { admin: true });
+
+  // ... and the "Add to Library" button under each folder on Project setup works on the open project, for anyone who can open it.
+  route('POST', '/api/projects/:id/standards/adopt', async ({ req, user, params }) => {
+    const project = await requireProject(user, params.id);
+    return adopt(user, project, await readJson(req, 30_000));
+  });
 
   // ---- projects: bid/award dates and pinned standards --------------------------------------
   route('PUT', '/api/projects/:id/standards', async ({ req, user, params }) => {
@@ -280,8 +300,9 @@ export function registerLibraryRoutes({ route, readJson, clean, requireProject, 
     if (!rev) throw new HttpError(400, 'Choose which revision of the standard this project is bound to.');
     const basis = ['bid', 'award', 'manual'].includes(b.basis) ? b.basis : 'manual';
     const prev = (project.standards || []).find((p) => p.standardId === std.id);
+    const role = b.role === 'project' || b.role === 'other' ? b.role : pinRole(prev); // changing the revision keeps how the project uses it
     const pin = {
-      standardId: std.id, revisionId: rev.id, basis, chosenAt: Date.now(), chosenBy: user.displayName,
+      standardId: std.id, revisionId: rev.id, basis, role, chosenAt: Date.now(), chosenBy: user.displayName,
       off: prev && prev.revisionId === rev.id ? prev.off || [] : [],
       note: clean(b.note, 300),
     };

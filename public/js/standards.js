@@ -106,11 +106,13 @@ export async function attachDialog({ project, current = null, onDone }) {
 
 /**
  * The standards attached to a project, with the files of the bound revision (tick to use).
- *   pins      data.standards from GET /api/projects/:id
+ *   pins      data.standards from GET /api/projects/:id (already limited to the role being drawn)
+ *   role      'other' (reference standards) or 'project' (the job's own specs that were added to the Library)
  *   onChanged reload the page after attach / change / remove
  */
-export function standardsBlock({ project, pins, onChanged }) {
+export function standardsBlock({ project, pins, onChanged, role = 'other' }) {
   if (!pins.length) {
+    if (role === 'project') return null;
     return h('div', { class: 'std-empty' },
       h('p', { class: 'muted small-text' }, 'No Library standard is attached. If this job is bound to an owner standard that other jobs use too (for example Yale), attach it here instead of uploading it again, and pick the revision in effect when the job was awarded.'));
   }

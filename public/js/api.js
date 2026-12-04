@@ -99,6 +99,7 @@ export const api = {
   duplicates: () => request('GET', '/admin/duplicates'),
   removeDuplicates: (body) => request('POST', '/admin/duplicates/remove', { body }),
   adoptIntoLibrary: (body) => request('POST', '/admin/library/adopt', { body }),
+  adoptProjectSpecs: (projectId, body) => request('POST', `/projects/${projectId}/standards/adopt`, { body }),
 
   hub: () => request('GET', '/admin/hub'),
   hubTest: () => request('POST', '/admin/hub/test', { body: {} }),

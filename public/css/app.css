@@ -348,3 +348,17 @@ td.actions .btn { margin-right: 0.3rem; }
 .adopt-docs .checklist { display: grid; gap: 0.3rem; max-height: 240px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 0.5rem 0.7rem; }
 .dup-group { border: 1px solid var(--line); border-radius: 10px; padding: 0.7rem 0.9rem; margin-top: 0.7rem; background: var(--panel); display: grid; gap: 0.4rem; }
 .dup-group .findings { margin: 0; }
+
+/* Project setup: spec folders */
+.spec-section { margin-top: 1rem; }
+.folder { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); }
+.folder > summary { display: flex; align-items: center; gap: 0.6rem; padding: 0.7rem 0.9rem; cursor: pointer; list-style: none; user-select: none; }
+.folder > summary::-webkit-details-marker { display: none; }
+.folder > summary::after { content: ''; width: 0.5rem; height: 0.5rem; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); transform: rotate(-45deg); transition: transform 0.15s; margin-left: 0.3rem; flex: none; }
+.folder[open] > summary::after { transform: rotate(45deg); }
+.folder > summary:hover { background: var(--panel-2); border-radius: 10px; }
+.folder-name { margin: 0; font-size: 1.05rem; }
+.folder-body { padding: 0.2rem 0.9rem 0.9rem; border-top: 1px solid var(--line); padding-top: 0.8rem; }
+.folder-actions { margin-top: 0.55rem; }
+.std-section { margin-top: 0.8rem; }
+.std-section:empty { display: none; margin: 0; }

@@ -83,7 +83,7 @@ git push
 | Button | What is there |
 |---|---|
 | **Chat** (the project's main page) | Ask in plain language. Section numbers and product names help ("26 05 33 pull box gauge"). A chip at the top shows how many specs are in use. The *Company archive* switch controls whether other projects are searched. |
-| **Project setup** | Set the **bid and award dates**, upload **Project specs** and **Contract documents**, attach **Library standards** (and pick the revision), upload **Other specs** that are not in the Library, and tick which ones the project reads. Also edit or delete the project, and run a **Conflict scan**. |
+| **Project setup** | Set the **bid and award dates**. Specs live in two **folders**, **Project specs** and **Other specs** (closed by default; click one to upload into it and see its files). **Add to Library** under each folder stores those specs in the company Library. Also upload **Contract documents**, attach **Library standards** (and pick the revision), tick which specs the project reads, edit or delete the project, and run a **Conflict scan**. |
 | **RFI review** | Start an RFI from an issue or a draft, and see the project's RFIs with how each was answered. |
 | **Submittal review** | Upload submittals, pre-review them, and see each review's verdict and outcome. |
 
@@ -99,6 +99,11 @@ git push
 
 - **Create a standard** (name, publisher, and an admin can add the owner's web address). Then **New revision**: type the revision date (the date the owner issued that set) and drop the files in. A new revision starts with the earlier revision's files, so you only upload what changed. A file that did not change is stored once and shared by every revision that uses it. A file that replaces an earlier one in the new revision (same section number) takes its place there only; older revisions keep theirs. **Compare** lists what was added, replaced or removed between two revisions.
 - **File dates.** If a file name carries a date (for example `26 05 33 Raceway and Boxes_08_01_17.pdf` or `..._20220328.pdf`), the app reads it and shows "File dated Aug 1, 2017". It is a hint from the name, not proof.
+- **Add specs to the Library from a job.** On **Project setup**, **Add to Library** sits under the **Project specs** folder and under the **Other specs** folder. It moves that folder's files into a standard (an existing one, or a new one you name) as one dated revision, and binds the job to it. Nothing is preselected for the standard, so job specs cannot land in an owner's bundle by accident.
+  - **Other specs** (such as the Yale standards) become a bundle other jobs can attach too.
+  - **Project specs** keep their role: the job still reads them as its own project specs, and answers label them that way, not as reference material. They show under the Project specs folder as "Project specs stored in the Library". A standard a job uses as its project specs cannot also take its reference specs.
+  - Revision date: use the date the owner issued the set (the newest date on the files is suggested), not the day you downloaded it.
+  - Anyone who can open the project can do this. A revision that another job already reads is protected, as for any upload.
 - **Attach to a job.** On **Project setup**, set the **Bid date** and **Award date**, then **Attach from Library**. The app suggests the revision that was in effect on the award date (and shows the one in effect at bid). It never picks the newest revision just because it is newest, and it does not guess when there is no award date. You decide, and the choice is recorded with who made it and when. Which revision actually binds depends on your contract's wording (see the example below); the dates are a starting point.
 - **Locked to that revision.** From then on the project's chats read only that revision. If the owner issues a newer one, the project is told one exists and stays where it is unless someone deliberately changes it. A revision that a project uses cannot be changed or deleted by a regular user.
 - **Untick files** of the bound revision on that project, the same way as other specs.
@@ -130,7 +135,7 @@ On a standard's page, **Is it current?** shows when it was last checked and what
 
 - **Remove extra copies** of a file within one job (nothing else is removed, and old citations keep opening, because the removed copy is redirected to the kept one);
 - **Merge a job's copy into the Library** when the Library already holds the same file, so only the Library copy remains and the job reads it through its bound revision;
-- **Move a job's reference specs into a Library standard**, as one dated revision. The job is bound to that revision, its tick marks carry over, and the files leave the job's own uploads.
+- **Add a job's specs to a Library standard** (project specs or other specs), as one dated revision. The job is bound to that revision, its tick marks carry over, and the files leave the job's own uploads. This is the same as **Add to Library** on the job's own Project setup page.
 
 Nothing is deleted until you choose. Going forward, uploading a file that is already stored is caught for you: if the Library has it, the app says so and links to it; if another job has it, you can still add it to this job on purpose ("Add it to this project anyway"); if this job has it, it is skipped.
 
@@ -236,7 +241,7 @@ Without a `.env`, the dev server signs you in as `admin` / `admin-dev-pw`.
 - **Deploy previews share data.** Netlify Blobs stores are site-wide, so a deploy preview or branch deploy reads and writes the same data as production. Avoid destructive testing on previews.
 - **Scale.** Search loads page indexes from Blobs per request. That is comfortable for a few hundred documents. If the archive grows far beyond that, the next step is moving the index to a database with full-text or vector search.
 - **History quality.** History is only as good as what gets recorded. A review that nobody recorded the outcome for still shows up, marked "outcome: not recorded", and Claude is told to treat it as unconfirmed.
-- **Who can do what in the Library.** Any signed-in user can create a standard, add revisions and files, and attach a standard to a project. Only an admin can set the owner's web address and watch list, delete a standard, change a project's revision after it was chosen, or run Archive cleanup.
+- **Who can do what in the Library.** Any signed-in user can create a standard, add revisions and files, attach a standard to a project, and use **Add to Library** on a project they can open. Only an admin can set the owner's web address and watch list, delete a standard, change a revision other jobs already read, or run Archive cleanup.
 - **The update check is not live-tested against Yale.** It is written for a normal web page of PDF links and has been tested against a stand-in site, not Yale's real pages or Netlify's scheduler. After you set the address, press **Check the website now** and read what it reports. If Yale's site is organized differently, it will say it could not check or find nothing, and the manual check still works.
 - **Scheduled tasks run on production.** Netlify runs scheduled functions only on the published production deploy, not on previews or branch deploys.
 - **Ticked specs are a project setting, not a permission.** They change what this project's chats read. They do not hide a spec from the company archive.

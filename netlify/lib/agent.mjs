@@ -219,7 +219,7 @@ async function loadLibraryContext(chat) {
     const rev = std && findRevision(std, pin.revisionId);
     if (!rev) continue;
     const off = new Set(pin.off || []);
-    for (const id of rev.docIds) if (!off.has(id)) bound.set(id, { standardName: std.name, revisionDate: rev.date, revisionLabel: revisionLabel(rev), basis: pin.basis });
+    for (const id of rev.docIds) if (!off.has(id)) bound.set(id, { standardName: std.name, revisionDate: rev.date, revisionLabel: revisionLabel(rev), basis: pin.basis, role: pin.role === 'project' ? 'project' : 'other' });
     const newer = sortedRevisions(std).filter((r) => r.date > rev.date);
     pins.push({ std, rev, pin, newer });
   }
@@ -236,13 +236,15 @@ function projectContextText(lib) {
   lines.push(`- Project: ${project.name}. Bid date: ${project.bidDate || 'not recorded'}. Award date: ${project.awardDate || 'not recorded'}.`);
   if (!pins.length) lines.push('- No Library standards are attached to this project.');
   for (const { std, rev, pin, newer } of pins) {
-    lines.push(`- ${std.name}: this project is bound to revision ${rev.date}${rev.label ? ` ("${rev.label}")` : ''}, ${BASIS_TEXT[pin.basis] || BASIS_TEXT.manual}${pin.chosenBy ? ` (chosen by ${pin.chosenBy})` : ''}.`
+    lines.push(`- ${std.name}: this project is bound to revision ${rev.date}${rev.label ? ` ("${rev.label}")` : ''}, ${BASIS_TEXT[pin.basis] || BASIS_TEXT.manual}${pin.chosenBy ? ` (chosen by ${pin.chosenBy})` : ''}.${pin.role === 'project' ? ' This project uses these files as its own PROJECT SPECS.' : ''}`
       + (newer.length ? ` Newer revision${newer.length === 1 ? '' : 's'} in the Library: ${newer.map((r) => r.date).join(', ')}. These do not apply unless the contract or a change order says so.` : ' It is the newest revision in the Library.'));
   }
   return lines.join('\n');
 }
 
 const KIND_LABEL = { project: 'PROJECT SPEC', other: 'OTHER SPEC', submittal: 'SUBMITTAL', contract: 'CONTRACT' };
+// What a document is FOR THIS PROJECT: a Library file bound to the project as its own project specs counts as a project spec.
+const roleOf = (doc, ctx) => ctx.library?.bound.get(doc.id)?.role || kindOf(doc);
 const wantKind = (k) => (k === 'project' || k === 'other' || k === 'contract' ? k : null);
 const noRefs = (s) => String(s || '').replace(/\[ref:[0-9a-f]{8}:\d+\]/g, '');
 const dateOf = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -256,7 +258,7 @@ function label(doc, chat, ctx) {
     const pin = ctx.library.pins.find((x) => x.std.id === lib.standardId);
     where = `archive: Library ${lib.standardName}, revision ${[...new Set(lib.dates)].sort().join(' / ')} - NOT this project's revision${pin ? ` (this project is bound to ${pin.rev.date})` : ' (this standard is not attached to this project)'}`;
   } else where = doc.projectId === chat.projectId ? 'this project' : `archive: ${ctx.projectNames.get(doc.projectId) || 'other project'}`;
-  return `[doc ${doc.id} | ${KIND_LABEL[kindOf(doc)]} | ${doc.title}${doc.section ? ` (${doc.section})` : ''}${doc.docDate ? ` (file dated ${doc.docDate})` : ''} | ${where}]`;
+  return `[doc ${doc.id} | ${KIND_LABEL[roleOf(doc, ctx)]} | ${doc.title}${doc.section ? ` (${doc.section})` : ''}${doc.docDate ? ` (file dated ${doc.docDate})` : ''} | ${where}]`;
 }
 
 async function runTool(block, chat, ctx) {
@@ -267,7 +269,7 @@ async function runTool(block, chat, ctx) {
       if (!query) return { text: 'Error: query is empty.', error: true };
       let { docs, useAll } = await scopeDocs(chat, input.scope, ctx);
       const kind = wantKind(input.kind);
-      if (kind) docs = docs.filter((d) => kindOf(d) === kind);
+      if (kind) docs = docs.filter((d) => roleOf(d, ctx) === kind);
       if (input.section) {
         const want = digits(input.section);
         const words = String(input.section).toLowerCase();
@@ -332,7 +334,7 @@ async function runTool(block, chat, ctx) {
     if (block.name === 'list_documents') {
       let { docs } = await scopeDocs(chat, input.scope, ctx);
       const lk = wantKind(input.kind);
-      if (lk) docs = docs.filter((d) => kindOf(d) === lk);
+      if (lk) docs = docs.filter((d) => roleOf(d, ctx) === lk);
       const f = String(input.filter || '').toLowerCase().trim();
       if (f) docs = docs.filter((d) => `${d.title} ${d.section} ${ctx.projectNames.get(d.projectId) || ''} ${ctx.library.all.get(d.id)?.standardName || ''}`.toLowerCase().includes(f));
       ctx.events.push({ type: 'list', count: docs.length });

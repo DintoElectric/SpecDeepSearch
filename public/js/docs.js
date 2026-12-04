@@ -20,9 +20,9 @@ export const KINDS = {
   },
   other: {
     title: 'Other specs',
-    blurb: 'Reference material to compare against: owner design standards, company guidelines, outside standards. For an owner standard that other jobs use too (for example Yale), attach it from the Library instead of uploading it again.',
+    blurb: 'Reference material to compare against: owner design standards, company guidelines, outside standards. For an owner standard that other jobs use too (for example Yale), use Add to Library so it is stored once, or attach it from the Library.',
     drop: 'Drop other spec files here',
-    empty: ['No other specs uploaded', 'Attach a standard from the Library above, or add reference files here so chats can compare them with the project specs.'],
+    empty: ['No other specs uploaded', 'Drop reference files in the box above, or attach a standard from the Library, so chats can compare them with the project specs.'],
   },
   contract: {
     title: 'Contract documents',
