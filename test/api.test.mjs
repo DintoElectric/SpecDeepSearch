@@ -691,6 +691,74 @@ test('chats read the bound standard revision and the contract; other revisions a
   await call('DELETE', `/api/library/${std.id}`, { cookie: admin });
 });
 
+test("project specs added to the Library are still read as the job's own project specs; anyone on the project can add them", async () => {
+  const proj = (await call('POST', '/api/projects', { cookie: member, body: { name: 'Member job', awardDate: '2025-10-01' } })).data.project;
+  const p1 = await upload(member, proj.id, '26 05 33 Raceway_20250901.pdf', [{ p: 1, text: 'Pull box gauge: the job spec requires 12 gauge steel.' }], 'project');
+  const p2 = await upload(member, proj.id, '26 05 26 Grounding_20250901.pdf', [{ p: 1, text: 'Grounding: the job spec requires copper-clad rods.' }], 'project');
+  const o1 = await upload(member, proj.id, 'Owner Standard_20250901.pdf', [{ p: 1, text: 'Pull box gauge: the owner standard says 14 gauge.' }], 'other');
+  const adoptPath = `/api/projects/${proj.id}/standards/adopt`;
+
+  // the files must be of the kind chosen
+  assert.equal((await call('POST', adoptPath, { cookie: member, body: { role: 'project', docIds: [o1.id], newStandard: { name: 'Nope' }, revisionDate: '2025-09-01' } })).status, 400);
+  assert.equal((await call('GET', '/api/library', { cookie: member })).data.standards.length, 0, 'nothing was created by the refused request');
+
+  const r = await call('POST', adoptPath, { cookie: member, body: { role: 'project', docIds: [p1.id, p2.id], newStandard: { name: 'Member job specs' }, revisionDate: '2025-09-01' } });
+  assert.equal(r.status, 200, JSON.stringify(r.data));
+  assert.equal(r.data.moved, 2);
+  assert.equal(r.data.role, 'project');
+  assert.equal(r.data.pinned, true);
+  let now = (await call('GET', `/api/projects/${proj.id}`, { cookie: member })).data;
+  assert.deepEqual(now.documents.map((d) => d.kind), ['other'], 'the project specs left the job uploads; the reference spec stayed');
+  assert.equal(now.standards[0].role, 'project');
+  assert.equal(now.standards[0].docs.length, 2);
+
+  // a standard the job uses as its project specs cannot also take its reference specs
+  const clash = await call('POST', adoptPath, { cookie: member, body: { role: 'other', docIds: [o1.id], standardId: r.data.standardId, revisionDate: '2025-09-01' } });
+  assert.equal(clash.status, 400);
+  assert.match(clash.data.error || '', /already uses/);
+
+  // changing the revision keeps how the job uses it
+  await call('POST', `/api/library/${r.data.standardId}/revisions`, { cookie: member, body: { date: '2026-03-01' } });
+  const std = (await call('GET', `/api/library/${r.data.standardId}`, { cookie: member })).data.standard;
+  const newest = std.revisions[0];
+  const put = await call('PUT', `/api/projects/${proj.id}/standards`, { cookie: member, body: { standardId: std.id, revisionId: newest.id, basis: 'manual' } });
+  assert.equal(put.status, 200);
+  assert.equal(put.data.standards[0].role, 'project');
+  await call('PUT', `/api/projects/${proj.id}/standards`, { cookie: member, body: { standardId: std.id, revisionId: std.revisions[1].id, basis: 'award' } });
+
+  // the chat reads them as PROJECT SPEC (the job's own requirements), not as reference material
+  const chat = (await call('POST', `/api/projects/${proj.id}/chats`, { cookie: member, body: { useArchive: false } })).data.chat;
+  claudeCalls = [];
+  await ask(chat.id, member, 'pull box gauge?');
+  const seen = claudeCalls[1].messages[2].content[0].content;
+  assert.match(seen, new RegExp(`\\[doc ${p1.id} \\| PROJECT SPEC \\|[^\\]]*bound revision: Member job specs, revision 2025-09-01`));
+  assert.match(seen, new RegExp(`\\[doc ${o1.id} \\| OTHER SPEC \\|`));
+  assert.match(claudeCalls[0].system.map((b) => b.text).join('\n'), /uses these files as its own PROJECT SPECS/);
+
+  await call('DELETE', `/api/projects/${proj.id}`, { cookie: admin });
+  await call('DELETE', `/api/library/${std.id}`, { cookie: admin });
+});
+
+test('a long contract of thin pages uploads: many pages per request are fine, absurd batches are refused with a clear message', async () => {
+  const proj = (await call('POST', '/api/projects', { cookie: admin, body: { name: 'Long contract job' } })).data.project;
+  const created = await call('POST', `/api/projects/${proj.id}/documents`, { cookie: admin, body: { filename: 'Full Contract.pdf', size: 5000, kind: 'contract' } });
+  const id = created.data.doc.id;
+  assert.equal((await call('PUT', `/api/documents/${id}/parts/0`, { cookie: admin, body: Buffer.from('%PDF-fake'), raw: true })).status, 200);
+  const mk = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => ({ p: from + i, text: `Page ${from + i}. Exhibit signature page, nothing else here.` }));
+  // 450 thin pages in one request: the old limit (400) refused this and the upload failed with "Bad page batch."
+  assert.equal((await call('POST', `/api/documents/${id}/pages`, { cookie: admin, body: { batch: 0, pages: mk(1, 450) } })).status, 200);
+  assert.equal((await call('POST', `/api/documents/${id}/pages`, { cookie: admin, body: { batch: 1, pages: mk(451, 600) } })).status, 200);
+  const tooMany = await call('POST', `/api/documents/${id}/pages`, { cookie: admin, body: { batch: 2, pages: mk(1, 1001) } });
+  assert.equal(tooMany.status, 400);
+  assert.match(tooMany.data.error, /Too many pages in one request/);
+  assert.equal((await call('POST', `/api/documents/${id}/pages`, { cookie: admin, body: { batch: -1, pages: [] } })).status, 400);
+  const fin = await call('POST', `/api/documents/${id}/finalize`, { cookie: admin, body: { parts: 1, pageCount: 600 } });
+  assert.equal(fin.status, 200, JSON.stringify(fin.data));
+  assert.equal(fin.data.doc.pages, 600);
+  assert.equal(fin.data.doc.kind, 'contract');
+  await call('DELETE', `/api/projects/${proj.id}`, { cookie: admin });
+});
+
 test('cannot remove or disable the last admin', async () => {
   const users = (await call('GET', '/api/admin/users', { cookie: admin })).data.users;
   const boss = users.find((u) => u.username === 'boss');

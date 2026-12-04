@@ -21,6 +21,7 @@ const MIN_TEXT_CHARS = 40; // fewer than this on a page => treat as scanned and 
 const OCR_CONCURRENCY = 3;
 const TEXT_PAGE_CHARS = 3000;
 const BATCH_BYTES = 700_000;
+const BATCH_PAGES = 150; // a long contract is mostly thin pages (signature pages, exhibit covers): cap the page count too, not only the bytes
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -130,7 +131,7 @@ async function sendPages(docId, pages, signal) {
   for (const page of pages) {
     batch.push(page);
     size += page.text.length + 40;
-    if (size > BATCH_BYTES) await flush();
+    if (size > BATCH_BYTES || batch.length >= BATCH_PAGES) await flush();
   }
   await flush();
 }

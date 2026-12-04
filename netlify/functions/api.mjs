@@ -26,6 +26,7 @@ export const config = { path: ['/api', '/api/*'] };
 
 const PART_SIZE = 3_000_000; // original files are uploaded in slices this big (functions accept ~4.5 MB bodies)
 const MAX_FILE_BYTES = 200 * 1024 * 1024;
+const MAX_PAGES_PER_BATCH = 1000; // the browser sends at most 150 per request; this only guards the server
 const ALLOWED_EXT = ['.pdf', '.txt', '.md', '.csv'];
 const MAX_USER_MESSAGE = 8000;
 
@@ -360,7 +361,8 @@ route('POST', '/api/documents/:id/pages', async ({ req, user, params }) => {
   const doc = await ownUploadingDoc(user, params.id);
   const b = await readJson(req);
   const batch = Number(b.batch);
-  if (!Number.isInteger(batch) || batch < 0 || !Array.isArray(b.pages) || b.pages.length > 400) throw new HttpError(400, 'Bad page batch.');
+  if (!Number.isInteger(batch) || batch < 0 || !Array.isArray(b.pages)) throw new HttpError(400, 'Bad page batch.');
+  if (b.pages.length > MAX_PAGES_PER_BATCH) throw new HttpError(400, `Too many pages in one request (${b.pages.length}; the limit is ${MAX_PAGES_PER_BATCH}). Reload the page and try again.`);
   const pages = b.pages
     .map((x) => ({ p: Number(x.p), text: String(x.text || '').slice(0, 60_000), ...(x.ocr ? { ocr: true } : {}) }))
     .filter((x) => Number.isInteger(x.p) && x.p >= 1 && x.p <= 5000);
