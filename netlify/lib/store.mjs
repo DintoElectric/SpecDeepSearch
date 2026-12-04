@@ -5,6 +5,9 @@ import { getStore } from '@netlify/blobs';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const localLocks = new Map(); // `${dir}/${key}` -> tail promise (serializes update() calls in one process)
+
 function localStore(name) {
   const dir = () => path.join(process.env.LOCAL_DATA_DIR, name);
   const file = (key) => path.join(dir(), encodeURIComponent(key));
@@ -43,6 +46,25 @@ function localStore(name) {
     async delete(key) {
       await fs.rm(file(key), { force: true });
     },
+    // Read-modify-write without lost updates: fn(current|null) returns the next value.
+    async update(key, fn) {
+      const id = file(key);
+      const prev = localLocks.get(id) || Promise.resolve();
+      let release;
+      const gate = new Promise((r) => (release = r));
+      const tail = prev.then(() => gate);
+      localLocks.set(id, tail);
+      await prev;
+      try {
+        const buf = await read(key);
+        const next = await fn(buf ? JSON.parse(buf.toString('utf8')) : null);
+        await write(key, JSON.stringify(next));
+        return next;
+      } finally {
+        release();
+        if (localLocks.get(id) === tail) localLocks.delete(id);
+      }
+    },
     async keys(prefix = '') {
       let names;
       try {
@@ -80,6 +102,19 @@ export function openStore(name) {
     },
     async delete(key) {
       await s.delete(key);
+    },
+    // Read-modify-write using conditional writes (etag match), so two people saving at the
+    // same moment cannot overwrite each other. Retries a few times on conflict.
+    async update(key, fn) {
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const cur = await s.getWithMetadata(key, { type: 'json' });
+        const next = await fn(cur ? cur.data : null);
+        const condition = !cur ? { onlyIfNew: true } : cur.etag ? { onlyIfMatch: cur.etag } : null;
+        const res = await s.setJSON(key, next, condition || undefined);
+        if (!condition || res?.modified !== false) return next;
+        await sleep(40 + Math.random() * 120 * (attempt + 1));
+      }
+      throw new Error('Could not save because of repeated simultaneous edits. Please try again.');
     },
     async keys(prefix = '') {
       const { blobs } = await s.list({ prefix });

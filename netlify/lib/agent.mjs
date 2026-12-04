@@ -2,13 +2,21 @@
 //   Claude call -> run any search/read tools it asked for -> save progress.
 // The browser keeps calling until the turn is done. Doing it one round per request keeps
 // every request well inside Netlify's synchronous function time limit.
+//
+// A chat has a mode:  chat (default) | submittal_review | rfi | conflict_scan
 import { callClaude, CHAT_MODELS, chatEffort, defaultChatModel } from './claude.mjs';
-import { kindOf, listDocs, listProjects, loadBundles, loadIndex, saveChat } from './data.mjs';
+import { getDoc, getProject, isSpec, kindOf, listDocs, listProjects, loadBundles, loadIndex, saveChat } from './data.mjs';
+import { addEntry, HISTORY_TYPES, makeEntry, searchHistory, STATUS_LABEL, TYPE_LABEL } from './history.mjs';
 import { excerpt, searchBundles } from './search.mjs';
 import { newId } from './http.mjs';
 
-export const MAX_ROUNDS = 8; // Claude calls per question (the last one must be the answer)
+export const MODES = ['chat', 'submittal_review', 'rfi', 'conflict_scan'];
+const ROUNDS_BY_MODE = { chat: 8, rfi: 8, submittal_review: 14, conflict_scan: 14 }; // Claude calls per turn
+export const maxRounds = (chat) => ROUNDS_BY_MODE[chat.mode] || ROUNDS_BY_MODE.chat;
+export const MAX_ROUNDS = ROUNDS_BY_MODE.chat;
 const HISTORY_LIMIT = 16;
+const MAX_TOKENS = 4000; // per call; long reports continue in a follow-up call (see "continue" below)
+const MAX_CONTINUES = 4;
 
 const SYSTEM = `You are Spec Deep Search, a research assistant for an electrical contracting company. You answer questions about construction specifications (CSI Divisions 26, 27, 28 and related owner design standards) using ONLY text returned by your tools.
 
@@ -19,6 +27,11 @@ How to work
 - Search this project's documents first. When the company archive is enabled, documents from other projects can also be found; their results are labeled with the project name. Treat those as precedent or reference, not as requirements of this project, and say so.
 - For comparisons (other spec / owner standard vs. project spec, or two sections) search each side separately, using the kind filter, then report where they agree, conflict, or where one is silent. Say "not found" only after at least two differently worded searches.
 
+Conflicts and company history
+- When you state what a section requires and an OTHER SPEC covers the same topic, check it. If the two differ (a different rating, model, resolution, brand, method or threshold), lead that part with "Heads-up: conflict" and quote both with citations. The team has been burned before by submittals returned "revise and resubmit" because the project spec was stricter or looser than the owner's standard.
+- search_history finds the company's earlier work in this tool on any job: questions asked, answers given, submittal pre-reviews and RFIs, with the outcome when the team recorded one (for example how the design team answered an RFI). Use it (1) whenever you find a conflict, (2) when the topic is one where past jobs had issues (coordination study thresholds, emergency power routing, access control and video surveillance devices, contract stipulations, submittal requirements), and (3) before drafting an RFI.
+- When history is relevant, add a short "Precedent" note: which job, when, what happened, and the recorded outcome. Say "outcome not recorded" if there is none. History is precedent from other jobs, not a requirement of this one, and it can be incomplete or wrong, so say what to confirm in the current documents. Do not cite history with [ref:] brackets. If search_history finds nothing relevant, do not mention history at all. Never invent history.
+
 Answer format
 - Lead with the direct answer, then the supporting detail. Use short bullets or a table for comparisons. Keep it concise.
 - Quote exact values (sizes, gauges, percentages, voltages, NEMA/UL/NFPA references) as written, and cite every factual claim.
@@ -27,11 +40,65 @@ Answer format
 - If documents conflict, point out the conflict and what each says; do not silently pick one.
 - You are not the engineer of record. State what the spec says and flag where the user should confirm with the design team or an RFI.`;
 
+function modePrompt(chat, subject) {
+  if (chat.mode === 'submittal_review') {
+    return `MODE: SUBMITTAL PRE-REVIEW. You are checking a submittal package before the contractor sends it to the GC/CM, so that it is not returned "revise and resubmit".
+Subject: ${subject ? `SUBMITTAL document id ${subject.id}, "${subject.title}"${subject.section ? ` (${subject.section})` : ''}, ${subject.pages} pages` : 'the submittal is not available; tell the user to re-upload it'}. It is the contractor's own package, NOT a specification. Read it with search_submittal and read_pages (use that document id). Cite it like any other document with [ref:ID:PAGE].
+
+Procedure
+1. Learn what is actually being submitted: search_submittal for the product, manufacturer, model or catalog numbers, ratings, certifications and listings; read_pages for cut sheets and data tables. Start with the cover, summary and data sheets. You may call several tools in one step.
+2. Find the governing spec sections (the submittal title and section number are hints) with search_specs, once with kind "project" and once with kind "other". Read PART 1 (submittals, quality), PART 2 (products) and any testing or warranty requirements.
+3. Build the requirement list from the project spec AND any other spec on the same topic. For each requirement decide: MEETS (cite spec page and submittal page), DOES NOT MEET, NOT SHOWN (the submittal does not give the information) or UNCLEAR.
+4. Conflicts: where the project spec and an other spec differ on the same item, mark it CONFLICT. Quote both values with citations, say which is stricter, and say whether the submittal meets each. Then call search_history for that topic and report any precedent.
+5. Check the package against the spec's own submittal requirements (product data, shop drawings, certifications, test reports, samples, warranty, O&M, coordination, required format) and flag what is missing.
+
+Report (concise, tables preferred)
+- First line: READY TO SUBMIT, FIX BEFORE SUBMITTING, or HOLD, with one sentence why.
+- Table: Requirement | Spec says | Submittal shows | Status.
+- Conflicts and precedent (if any) with a recommendation, for example raise an RFI before submitting, or note on the transmittal which standard the product satisfies.
+- Missing or unclear items to fix. Questions for the team.
+- The design team makes the final call; say so briefly.
+Finish the FIRST full report with one last line, valid JSON, nothing after it:
+<meta>{"verdict":"ready|fix|hold","conflicts":0,"sections":["28 23 00"]}</meta>
+Follow-up questions do not need that line.`;
+  }
+  if (chat.mode === 'rfi') {
+    return `MODE: RFI ASSISTANT. The user describes an issue, or pastes a draft RFI. Produce a ready-to-send RFI, or pre-review their draft before it goes to the GC/CM.
+
+Procedure
+1. Search the project specs and the other specs for what the documents already say. If the documents already answer the question, say so plainly with citations: an RFI that the documents answer is usually rejected, so offer a short note instead.
+2. If the project spec and an other spec differ, quote both with citations.
+3. Call search_history for earlier RFIs, submittal reviews and questions on the same topic. If it was answered before on another job, say what was asked and how it was answered, and use that to sharpen this RFI. Never claim it settles this job.
+
+Output
+- Drafting: an RFI with these parts: Subject; Spec references (section, paragraph or page, with [ref:] citations); Question (one issue, answerable); Background (the discrepancy, quoted); Contractor's proposed resolution; Impact on cost and schedule (write "None identified" unless the user gave numbers, and never invent numbers); Response requested by: [date].
+- Then "Pre-send check": short bullets on clarity, a single issue, complete references, tone (a question, not a claim), and what to attach (cut sheet, markup).
+- Pre-reviewing a draft: give the pre-send check first, then a tightened version.
+Finish the first full draft or review with one last line, valid JSON, nothing after it:
+<meta>{"subject":"short RFI subject","conflicts":0,"sections":["28 23 00"]}</meta>`;
+  }
+  if (chat.mode === 'conflict_scan') {
+    return `MODE: CONFLICT SCAN. Find where OTHER SPECS (owner design standards and reference documents) and PROJECT SPECS disagree on the same topic, so the team can raise it early, before a submittal is returned or work is built wrong.
+
+Procedure
+1. list_documents with scope "project" and kind "other", then kind "project", to see what exists. Pair documents by CSI section number or topic. If the user gave a focus, limit the scan to it.
+2. For each pairing, search both sides for the same topics: devices and models, ratings, performance and resolution, brand requirements, installation methods, testing and acceptance, thresholds and criteria (for example coordination study criteria), emergency power routing, access control and video surveillance, contract stipulations, submittal requirements. Prioritize what drives cost or rejection.
+3. Report only real discrepancies you have quoted from BOTH sides, plus items an other spec requires that the project spec is silent on (label those "project spec silent"). Do not guess.
+4. For each one, call search_history and attach precedent when there is some.
+5. Your rounds are limited. Say which pairings you covered and which remain, so the user can run another scan with a narrower focus.
+
+Report: a table with # | Topic | Project spec says | Other spec says | Stricter | Risk | Precedent. Then "Recommended actions" (RFI now, note on the submittal, or confirm with the owner).
+Finish with one last line, valid JSON, nothing after it:
+<meta>{"conflicts":0,"sections":["28 23 00"]}</meta>`;
+  }
+  return '';
+}
+
 const TOOLS = [
   {
     name: 'search_specs',
     description:
-      'Keyword search across specification pages. Returns the best-matching passages with document id, title, page number and project. Call it several times with different wording. Section numbers such as "26 05 33" work as the query or in the section filter.',
+      'Keyword search across specification pages (project specs and other specs). Returns the best-matching passages with document id, title, kind, page number and project. Call it several times with different wording. Section numbers such as "26 05 33" work as the query or in the section filter.',
     input_schema: {
       type: 'object',
       properties: {
@@ -59,7 +126,7 @@ const TOOLS = [
   },
   {
     name: 'list_documents',
-    description: 'List the documents available to search (id, title, section, pages, project). Use it to see what is in the library or to find a document id.',
+    description: 'List the documents available to search (id, title, kind, section, pages, project). Use it to see what is in the library or to find a document id.',
     input_schema: {
       type: 'object',
       properties: {
@@ -69,18 +136,53 @@ const TOOLS = [
       },
     },
   },
+  {
+    name: 'search_history',
+    description:
+      "Search the company's earlier work in this tool across every job: questions asked, answers given, submittal pre-reviews and RFIs, with the recorded outcome when there is one. Use it for precedent when specs conflict, before drafting an RFI, and for topics where past jobs had issues. Results are precedent from other jobs, not requirements.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Topic words, e.g. "video surveillance camera resolution" or "emergency power generator routing".' },
+        type: { type: 'string', enum: ['question', 'submittal_review', 'rfi', 'conflict_scan', 'any'], description: 'Limit to one kind of entry. Default "any".' },
+        limit: { type: 'integer', description: 'Number of entries (1-8, default 5).' },
+      },
+      required: ['query'],
+    },
+  },
 ];
+
+const SUBMITTAL_TOOL = {
+  name: 'search_submittal',
+  description: 'Keyword search inside the submittal being reviewed only. Returns matching passages with page numbers.',
+  input_schema: {
+    type: 'object',
+    properties: {
+      query: { type: 'string', description: 'Words to look for, e.g. "resolution", "model number", "UL listing", "operating temperature".' },
+      limit: { type: 'integer', description: 'Number of passages (1-15, default 8).' },
+    },
+    required: ['query'],
+  },
+};
+
+const toolsFor = (chat) => (chat.mode === 'submittal_review' ? [...TOOLS, SUBMITTAL_TOOL] : TOOLS);
 
 const digits = (s) => String(s || '').replace(/\D/g, '');
 
+// A project's own specs can be switched off on its Project setup page (doc.enabled === false).
+// Switched-off specs are ignored by this project's chats, RFIs, reviews and scans, but stay in the
+// company archive, so other projects can still find them.
 async function scopeDocs(chat, requested) {
   const useAll = chat.useArchive && requested !== 'project';
-  const docs = await listDocs({ projectId: useAll ? null : chat.projectId, readyOnly: true });
+  let docs = await listDocs({ projectId: useAll ? null : chat.projectId, readyOnly: true, specsOnly: true });
+  docs = docs.filter((d) => !(d.projectId === chat.projectId && d.enabled === false));
   return { docs, useAll };
 }
 
-const KIND_LABEL = { project: 'PROJECT SPEC', other: 'OTHER SPEC' };
+const KIND_LABEL = { project: 'PROJECT SPEC', other: 'OTHER SPEC', submittal: 'SUBMITTAL' };
 const wantKind = (k) => (k === 'project' || k === 'other' ? k : null);
+const noRefs = (s) => String(s || '').replace(/\[ref:[0-9a-f]{8}:\d+\]/g, '');
+const dateOf = (ms) => new Date(ms).toISOString().slice(0, 10);
 
 function label(doc, chat, projectNames) {
   const where = doc.projectId === chat.projectId ? 'this project' : `archive: ${projectNames.get(doc.projectId) || 'other project'}`;
@@ -103,7 +205,7 @@ async function runTool(block, chat, ctx) {
       }
       if (!docs.length) {
         ctx.events.push({ type: 'search', query, scope: useAll ? 'all' : 'project', kind, hits: 0 });
-        return { text: kind ? `No ${KIND_LABEL[kind].toLowerCase()}s are available in that scope. Try kind "any", or ask the user to upload them.` : 'No documents are available in that scope. Ask the user to upload specifications.' };
+        return { text: kind ? `No ${KIND_LABEL[kind].toLowerCase()}s are available in that scope (none uploaded, or none checked for use on the Project setup page). Try kind "any", or tell the user to upload or check them.` : 'No documents are available in that scope (none uploaded, or none checked for use on the Project setup page). Tell the user to upload specifications or check them on the Project setup page.' };
       }
       const bundles = await loadBundles(docs);
       const k = Math.min(15, Math.max(1, Number(input.limit) || 8));
@@ -120,9 +222,29 @@ async function runTool(block, chat, ctx) {
       return { text: lines.join('\n') };
     }
 
+    if (block.name === 'search_submittal') {
+      const query = String(input.query || '').trim();
+      if (!query) return { text: 'Error: query is empty.', error: true };
+      if (!ctx.subject) return { text: 'Error: there is no submittal attached to this chat.', error: true };
+      const bundles = await loadBundles([ctx.subject]);
+      const k = Math.min(15, Math.max(1, Number(input.limit) || 8));
+      const hits = searchBundles(bundles, query, { k });
+      ctx.events.push({ type: 'search', query, scope: 'submittal', kind: 'submittal', hits: hits.length });
+      ctx.seen.add(ctx.subject.id);
+      if (!hits.length) return { text: `No passages in the submittal matched "${query}". Try other words, or read_pages.` };
+      const lines = [`${hits.length} passage(s) in the submittal for "${query}":`, ''];
+      for (const h of hits) {
+        lines.push(`${label(h.doc, chat, ctx.projectNames)} page ${h.p}`);
+        lines.push(excerpt(h.text, query, 900));
+        lines.push('');
+      }
+      return { text: lines.join('\n') };
+    }
+
     if (block.name === 'read_pages') {
       const { docs } = await scopeDocs(chat, 'all');
-      const doc = docs.find((d) => d.id === String(input.document_id || '').trim());
+      const id = String(input.document_id || '').trim();
+      const doc = docs.find((d) => d.id === id) || (ctx.subject && ctx.subject.id === id ? ctx.subject : null);
       if (!doc) return { text: 'Error: no such document id in this scope. Use an id from search results or list_documents.', error: true };
       const ix = await loadIndex(doc);
       const start = Math.max(1, Math.floor(Number(input.start_page) || 1));
@@ -149,6 +271,27 @@ async function runTool(block, chat, ctx) {
       return { text: rows.length ? `${docs.length} document(s):\n${rows.join('\n')}` : 'No documents found.' };
     }
 
+    if (block.name === 'search_history') {
+      const query = String(input.query || '').trim();
+      if (!query) return { text: 'Error: query is empty.', error: true };
+      const type = HISTORY_TYPES.includes(input.type) ? input.type : null;
+      const limit = Math.min(8, Math.max(1, Number(input.limit) || 5));
+      const hits = await searchHistory(query, { type, excludeChatId: chat.id, limit });
+      ctx.events.push({ type: 'history', query, hits: hits.length });
+      if (!hits.length) return { text: `No earlier history matched "${query}". Do not mention history in your answer.` };
+      const lines = [`${hits.length} earlier item(s) for "${query}". These are precedent from other work, not requirements:`, ''];
+      for (const { entry: e } of hits) {
+        const status = e.outcomeStatus ? STATUS_LABEL[e.outcomeStatus] : 'not recorded';
+        lines.push(`[history ${e.id} | ${TYPE_LABEL[e.type]} | ${e.projectName}${e.projectId === chat.projectId ? ' (this project)' : ''} | ${dateOf(e.createdAt)} | outcome: ${status}]`);
+        lines.push(`Title: ${e.title}`);
+        if (e.question && e.question !== e.title) lines.push(`Asked: ${noRefs(e.question).slice(0, 500)}`);
+        lines.push(`Result at the time: ${noRefs(e.answer).replace(/\s+/g, ' ').slice(0, 800)}`);
+        if (e.outcome) lines.push(`Recorded outcome: ${e.outcome}`);
+        lines.push('');
+      }
+      return { text: lines.join('\n') };
+    }
+
     return { text: `Error: unknown tool ${block.name}`, error: true };
   } catch (e) {
     console.error('tool error', block.name, e);
@@ -170,6 +313,16 @@ function extractSources(text, seen, docById) {
   return out;
 }
 
+/** Remove the <meta>{...}</meta> line the report modes end with; returns the parsed JSON (or null). */
+export function takeMeta(answer) {
+  let meta = null;
+  const cleaned = answer.replace(/<meta>\s*([\s\S]*?)\s*<\/meta>/gi, (_, body) => {
+    try { meta = JSON.parse(body); } catch { /* ignore a malformed line */ }
+    return '';
+  });
+  return { answer: cleaned.trim(), meta: meta && typeof meta === 'object' ? meta : null };
+}
+
 function historyMessages(chat) {
   return chat.messages
     .filter((m) => m.text)
@@ -177,21 +330,61 @@ function historyMessages(chat) {
     .map((m) => ({ role: m.role, content: m.text }));
 }
 
+const ENTRY_TYPE = { chat: 'question', submittal_review: 'submittal_review', rfi: 'rfi', conflict_scan: 'conflict_scan' };
+
+/** Log the finished answer to the company history. Never throws: history must not break answering. */
+async function logHistory(chat, message, userText, meta, docById, subject) {
+  try {
+    const mode = chat.mode || 'chat';
+    const firstAnswer = chat.messages.filter((m) => m.role === 'assistant').length === 1;
+    if (mode === 'chat' ? !(message.events || []).some((e) => e.type === 'search' || e.type === 'read') : !(meta || firstAnswer)) return null;
+    const project = await getProject(chat.projectId);
+    if (!project) return null;
+    const sections = [
+      ...message.sources.map((s) => docById.get(s.docId)?.section),
+      ...(Array.isArray(meta?.sections) ? meta.sections.map(String) : []),
+    ];
+    const subjectLine = String(meta?.subject || '').replace(/\s+/g, ' ').trim();
+    const title =
+      mode === 'submittal_review' ? `Submittal review: ${subject?.title || 'submittal'}`
+      : mode === 'rfi' ? `RFI: ${subjectLine || userText}`
+      : mode === 'conflict_scan' ? `Conflict scan: ${userText.replace(/^.*?focus:\s*/i, '').slice(0, 100) || project.name}`
+      : userText;
+    const entry = makeEntry({
+      type: ENTRY_TYPE[mode], chat, project, question: userText, answer: message.text, sources: message.sources, sections, title,
+      flags: {
+        ...(Number.isFinite(Number(meta?.conflicts)) && meta?.conflicts !== undefined ? { conflicts: Number(meta.conflicts) } : {}),
+        ...(['ready', 'fix', 'hold'].includes(meta?.verdict) ? { verdict: meta.verdict } : {}),
+        ...(subject ? { submittalId: subject.id } : {}),
+      },
+    });
+    await addEntry(entry, { actor: { id: chat.userId, displayName: chat.userName }, project });
+    return entry.id;
+  } catch (e) {
+    console.error('history log failed', e);
+    return null;
+  }
+}
+
 /**
  * Start a new turn (text given) or continue the pending one (text omitted).
  * Returns { done, events, message? }
  */
 export async function advanceTurn(chat, { text } = {}) {
+  const mode = MODES.includes(chat.mode) ? chat.mode : 'chat';
   if (text) {
     const userMsg = { id: newId(), role: 'user', text: text.slice(0, 8000), ts: Date.now() };
     const history = historyMessages(chat);
     chat.messages.push(userMsg);
-    if (chat.messages.filter((m) => m.role === 'user').length === 1) chat.title = text.replace(/\s+/g, ' ').slice(0, 70);
+    if (mode === 'chat' && chat.messages.filter((m) => m.role === 'user').length === 1) chat.title = text.replace(/\s+/g, ' ').slice(0, 70);
+    chat.startText = null;
     chat.pending = {
       api: [...history, { role: 'user', content: userMsg.text }],
       round: 0,
       events: [],
       seen: [],
+      parts: [],
+      continues: 0,
       usage: { input: 0, output: 0 },
       startedAt: Date.now(),
     };
@@ -204,16 +397,26 @@ export async function advanceTurn(chat, { text } = {}) {
   const projectNames = new Map((await listProjects()).map((p) => [p.id, p.name]));
   const allDocs = await listDocs({ readyOnly: true });
   const docById = new Map(allDocs.map((d) => [d.id, d]));
-  const ctx = { events: [], seen: new Set(pending.seen), projectNames };
+  let subject = null;
+  if (chat.subjectDocId) {
+    const d = await getDoc(chat.subjectDocId);
+    if (d && d.status === 'ready' && d.projectId === chat.projectId && !isSpec(d)) subject = d;
+  }
+  const ctx = { events: [], seen: new Set(pending.seen), projectNames, subject };
 
   const model = CHAT_MODELS[chat.model] ? chat.model : defaultChatModel();
-  const lastRound = pending.round >= MAX_ROUNDS - 1;
+  const rounds = maxRounds(chat);
+  const lastRound = pending.round >= rounds - 1;
+
+  const system = [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }];
+  const extra = modePrompt({ ...chat, mode }, subject);
+  if (extra) system.push({ type: 'text', text: extra });
 
   const body = {
     model,
-    max_tokens: 8000,
-    system: [{ type: 'text', text: SYSTEM, cache_control: { type: 'ephemeral' } }],
-    tools: TOOLS,
+    max_tokens: MAX_TOKENS,
+    system,
+    tools: toolsFor({ ...chat, mode }),
     messages: pending.api,
     output_config: { effort: chatEffort() },
   };
@@ -236,7 +439,7 @@ export async function advanceTurn(chat, { text } = {}) {
       content: results[i].text,
       ...(results[i].error ? { is_error: true } : {}),
     }));
-    if (pending.round >= MAX_ROUNDS - 1) {
+    if (pending.round >= rounds - 1) {
       blocks.push({ type: 'text', text: 'Search budget used up. Write the best answer you can from what you found, cite it, and say what you could not confirm.' });
     }
     pending.api.push({ role: 'user', content: blocks });
@@ -246,16 +449,32 @@ export async function advanceTurn(chat, { text } = {}) {
     return { done: false, events: ctx.events };
   }
 
+  // Text answer (possibly cut off by the per-call token limit).
+  const segment = (resp.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('');
+  pending.parts = pending.parts || [];
+  pending.parts.push(segment);
+
+  // Long reports: a single call must stay well inside the function time limit, so when a call stops
+  // at the token limit, ask for the rest in a follow-up call and join the pieces.
+  if (resp.stop_reason === 'max_tokens' && segment.trim() && (pending.continues || 0) < MAX_CONTINUES) {
+    pending.continues = (pending.continues || 0) + 1;
+    pending.api[pending.api.length - 1] = { role: 'assistant', content: segment };
+    pending.api.push({ role: 'user', content: 'Continue exactly where you stopped. Do not repeat anything you already wrote.' });
+    pending.events.push(...ctx.events);
+    pending.seen = [...ctx.seen];
+    await saveChat(chat);
+    return { done: false, events: ctx.events };
+  }
+
   // Final answer
-  let answer = (resp.content || [])
-    .filter((b) => b.type === 'text')
-    .map((b) => b.text)
-    .join('\n')
-    .trim();
+  let answer = pending.parts.join('').trim();
   if (resp.stop_reason === 'refusal') answer = answer || 'Claude declined to answer this request.';
   if (resp.stop_reason === 'max_tokens') answer += '\n\n_(The answer was cut off. Ask me to continue or narrow the question.)_';
   if (!answer) answer = 'I could not produce an answer. Please try rephrasing the question.';
+  const taken = takeMeta(answer);
+  answer = taken.answer || answer;
 
+  const userText = [...chat.messages].reverse().find((m) => m.role === 'user')?.text || '';
   const message = {
     id: newId(),
     role: 'assistant',
@@ -268,6 +487,12 @@ export async function advanceTurn(chat, { text } = {}) {
   };
   chat.messages.push(message);
   chat.pending = null;
+  if (mode === 'rfi' && taken.meta?.subject && chat.messages.filter((m) => m.role === 'assistant').length === 1) {
+    chat.title = `RFI: ${String(taken.meta.subject).replace(/\s+/g, ' ').trim()}`.slice(0, 70);
+  }
+  const historyId = await logHistory(chat, message, userText, taken.meta, docById, subject);
+  if (historyId) message.historyId = historyId;
+  if (taken.meta) message.meta = taken.meta;
   await saveChat(chat);
   return { done: true, events: ctx.events, message };
 }

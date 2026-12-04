@@ -6,11 +6,15 @@ import {
 import { CHAT_MODELS, defaultChatModel, ocrImage, ocrModel } from '../lib/claude.mjs';
 import {
   canAccessProject, clearFailures, clearTempPages, countParts, deleteChat, deleteDoc, deleteProjectCascade,
-  deleteUser, kindOf, normalizeKind, getChat, getDoc, getFailures, getPart, getProject, getUser, getUserByName, listChats, listDocs,
+  deleteUser, isSpec, kindOf, normalizeKind, getChat, getDoc, getFailures, getPart, getProject, getUser, getUserByName, listChats, listDocs,
   listProjects, listUsers, loadBundles, loadIndex, putPart, putTempPages, saveChat, saveDoc, saveIndex,
   saveProject, saveUser, setFailures, takeTempPages, userCount,
 } from '../lib/data.mjs';
-import { advanceTurn } from '../lib/agent.mjs';
+import { advanceTurn, MODES } from '../lib/agent.mjs';
+import { emit, feedConfigured, flushFeed, getFeedStatus, makeEvent, sendBatch } from '../lib/feed.mjs';
+import {
+  deleteEntry, entryForClient, everyEntry, getEntry, HISTORY_TYPES, listEntries, OUTCOME_STATUSES, searchHistory, updateEntry,
+} from '../lib/history.mjs';
 import { HttpError, json, newId, readJson, sessionCookie } from '../lib/http.mjs';
 import { buildIndex, excerpt, searchBundles } from '../lib/search.mjs';
 
@@ -85,6 +89,21 @@ async function requireDoc(id) {
   if (!doc) throw new HttpError(404, 'Document not found.');
   return doc;
 }
+
+// Specs are readable by every signed-in user (that is the company archive). Submittals are not specs:
+// only people who can open the project may read them.
+async function requireReadableDoc(user, id) {
+  const doc = await requireDoc(id);
+  if (kindOf(doc) === 'submittal' && !canAccessProject(user, await getProject(doc.projectId))) {
+    throw new HttpError(403, 'You do not have access to this submittal.');
+  }
+  return doc;
+}
+
+const docMeta = (d, projectName = '') => ({
+  id: d.id, title: d.title, section: d.section, kind: kindOf(d), filename: d.filename, pages: d.pages, ocrPages: d.ocrPages || 0,
+  projectId: d.projectId, projectName, ownerName: d.ownerName, createdAt: d.createdAt, updatedAt: d.indexedAt || d.createdAt,
+});
 
 function guessSection(base) {
   const m = base.match(/^\s*(\d{2})[\s._-]*(\d{2})[\s._-]*(\d{2})(?!\d)/);
@@ -234,6 +253,7 @@ route('GET', '/api/projects', async ({ user }) => {
   const [all, docs] = await Promise.all([listProjects(), listDocs()]);
   const stats = new Map();
   for (const d of docs) {
+    if (!isSpec(d)) continue;
     const s = stats.get(d.projectId) || { docCount: 0, pageCount: 0 };
     s.docCount++;
     s.pageCount += d.pages || 0;
@@ -261,7 +281,7 @@ route('POST', '/api/projects', async ({ req, user }) => {
 route('GET', '/api/projects/:id', async ({ user, params }) => {
   const project = await requireProject(user, params.id);
   const [documents, chats] = await Promise.all([listDocs({ projectId: project.id }), listChats(project.id)]);
-  return { project, documents: documents.map((d) => ({ ...d, kind: kindOf(d) })), chats };
+  return { project, documents: documents.map((d) => ({ ...d, kind: kindOf(d), enabled: d.enabled !== false })), chats };
 });
 
 route('PATCH', '/api/projects/:id', async ({ req, user, params }) => {
@@ -355,6 +375,8 @@ route('POST', '/api/documents/:id/finalize', async ({ req, user, params }) => {
   await saveIndex(doc, built);
   await saveDoc(doc);
   await clearTempPages(keys);
+  const proj = await getProject(doc.projectId);
+  emit([makeEvent('document.created', docMeta(doc, proj?.name || ''), { actor: user, project: proj })]);
   return { doc };
 });
 
@@ -366,14 +388,14 @@ route('POST', '/api/ocr', async ({ req }) => {
 });
 
 // ---- documents: reading --------------------------------------------------------------
-route('GET', '/api/documents/:id', async ({ params }) => {
-  const doc = await requireDoc(params.id);
+route('GET', '/api/documents/:id', async ({ user, params }) => {
+  const doc = await requireReadableDoc(user, params.id);
   const project = await getProject(doc.projectId);
   return { doc: { ...doc, projectName: project?.name || '' } };
 });
 
-route('GET', '/api/documents/:id/pages/:p', async ({ params }) => {
-  const doc = await requireDoc(params.id);
+route('GET', '/api/documents/:id/pages/:p', async ({ user, params }) => {
+  const doc = await requireReadableDoc(user, params.id);
   if (doc.status !== 'ready') throw new HttpError(409, 'This document is still being processed.');
   const ix = await loadIndex(doc);
   const p = Number(params.p);
@@ -385,8 +407,8 @@ route('GET', '/api/documents/:id/pages/:p', async ({ params }) => {
   };
 });
 
-route('GET', '/api/documents/:id/parts/:n', async ({ params }) => {
-  const doc = await requireDoc(params.id);
+route('GET', '/api/documents/:id/parts/:n', async ({ user, params }) => {
+  const doc = await requireReadableDoc(user, params.id);
   const buf = await getPart(doc.id, Number(params.n));
   if (!buf) throw new HttpError(404, 'File slice not found.');
   return new Response(buf, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'private, max-age=3600' } });
@@ -404,6 +426,28 @@ route('PATCH', '/api/documents/:id', async ({ req, user, params }) => {
   return { doc: { ...doc, kind: kindOf(doc) } };
 });
 
+// Check specs on or off for this project's chats, RFIs, submittal reviews and conflict scans.
+// Anyone who can open the project may do this (it only changes what the project's own chats read,
+// and is reversible). Body: { enabled: boolean, ids?: [docId], kind?: 'project' | 'other' }.
+route('PATCH', '/api/projects/:id/documents', async ({ req, user, params }) => {
+  const project = await requireProject(user, params.id);
+  const b = await readJson(req, 20_000);
+  if (typeof b.enabled !== 'boolean') throw new HttpError(400, 'Say whether the specs should be used.');
+  const ids = Array.isArray(b.ids) ? new Set(b.ids.map(String)) : null;
+  const kind = b.kind === 'project' || b.kind === 'other' ? b.kind : null;
+  if (!ids && !kind) throw new HttpError(400, 'Choose which specs to change.');
+  const changed = [];
+  for (const d of await listDocs({ projectId: project.id, specsOnly: true })) {
+    if (ids && !ids.has(d.id)) continue;
+    if (kind && kindOf(d) !== kind) continue;
+    if ((d.enabled !== false) === b.enabled) continue;
+    d.enabled = b.enabled;
+    await saveDoc(d);
+    changed.push(d.id);
+  }
+  return { enabled: b.enabled, changed };
+});
+
 route('DELETE', '/api/documents/:id', async ({ user, params }) => {
   const doc = await requireDoc(params.id);
   const project = await getProject(doc.projectId);
@@ -414,7 +458,7 @@ route('DELETE', '/api/documents/:id', async ({ user, params }) => {
 
 // ---- archive (every ready document, whatever project it lives in) ---------------------
 route('GET', '/api/archive/documents', async () => {
-  const [docs, projects] = await Promise.all([listDocs({ readyOnly: true }), listProjects()]);
+  const [docs, projects] = await Promise.all([listDocs({ readyOnly: true, specsOnly: true }), listProjects()]);
   const names = new Map(projects.map((p) => [p.id, p.name]));
   return {
     documents: docs.map((d) => ({
@@ -431,7 +475,7 @@ route('GET', '/api/archive/search', async ({ url }) => {
   const projectFilter = url.searchParams.get('project');
   const kindParam = url.searchParams.get('kind');
   const kindFilter = kindParam === 'project' || kindParam === 'other' ? kindParam : null;
-  const [docs, projects] = await Promise.all([listDocs({ readyOnly: true, projectId: projectFilter || null, kind: kindFilter }), listProjects()]);
+  const [docs, projects] = await Promise.all([listDocs({ readyOnly: true, specsOnly: true, projectId: projectFilter || null, kind: kindFilter }), listProjects()]);
   const names = new Map(projects.map((p) => [p.id, p.name]));
   const bundles = await loadBundles(docs);
   const hits = searchBundles(bundles, q, { k: limit });
@@ -446,12 +490,42 @@ route('GET', '/api/archive/search', async ({ url }) => {
 });
 
 // ---- chats ----------------------------------------------------------------------------
+const MODE_TITLE = { chat: 'New chat', submittal_review: 'Submittal review', rfi: 'New RFI', conflict_scan: 'Conflict scan' };
+
+// Opening message for the guided modes. The browser sends it automatically when the chat opens.
+function startTextFor(mode, subject, notes) {
+  const n = notes ? `\n\nNotes from me: ${notes}` : '';
+  if (mode === 'submittal_review') {
+    return `Pre-review this submittal before it goes to the GC/CM: "${subject.title}". Check it against the project specs and any other specs, flag conflicts between them, and check company history for precedent.${n}`;
+  }
+  if (mode === 'rfi') return `Help me with this RFI.${n || '\n\nNotes from me: (none)'}`;
+  if (mode === 'conflict_scan') {
+    return `Scan for conflicts between the other specs and the project specs. ${notes ? `Focus: ${notes}` : 'Focus: everything, highest-risk topics first.'}`;
+  }
+  return '';
+}
+
 route('POST', '/api/projects/:id/chats', async ({ req, user, params }) => {
   const project = await requireProject(user, params.id);
-  const b = await readJson(req, 10_000);
+  const b = await readJson(req, 20_000);
+  const mode = MODES.includes(b.mode) ? b.mode : 'chat';
+  let subject = null;
+  if (mode === 'submittal_review') {
+    subject = await getDoc(String(b.docId || ''));
+    if (!subject || subject.projectId !== project.id || kindOf(subject) !== 'submittal') throw new HttpError(400, 'Choose a submittal from this project to review.');
+    if (subject.status !== 'ready') throw new HttpError(409, 'That submittal is still being processed.');
+  }
+  const notes = clean(b.notes, 4000);
+  if (mode === 'rfi' && !notes && !b.startText) throw new HttpError(400, 'Describe the issue (or paste a draft RFI).');
+  // The browser sends startText as the first message as soon as the chat opens. Plain chats use it
+  // when a question is typed on the project's chat page before any chat exists.
+  const startText = (typeof b.startText === 'string' && b.startText.trim() ? b.startText.trim() : startTextFor(mode, subject, notes)).slice(0, MAX_USER_MESSAGE);
   const chat = {
     id: newId(), projectId: project.id, userId: user.id, userName: user.displayName,
-    title: clean(b.title, 70) || 'New chat', useArchive: b.useArchive !== false,
+    title: clean(b.title, 70) || (subject ? `Review: ${subject.title}`.slice(0, 70) : MODE_TITLE[mode]),
+    mode, ...(subject ? { subjectDocId: subject.id } : {}), ...(startText ? { startText } : {}),
+    // Guided modes work from this project's own documents; company history is searched either way.
+    useArchive: mode === 'chat' ? b.useArchive !== false : b.useArchive === true,
     model: CHAT_MODELS[b.model] ? b.model : defaultChatModel(),
     messages: [], pending: null, createdAt: Date.now(),
   };
@@ -493,6 +567,88 @@ route('POST', '/api/chats/:id/turn', async ({ req, user, params }) => {
   return { ...result, chat: { id: chat.id, title: chat.title } };
 });
 
+// ---- history (company-wide log of questions, reviews and RFIs) ---------------------------------
+const statusParam = (v) => (v && OUTCOME_STATUSES.includes(v) ? v : null);
+const typeParam = (v) => (v && HISTORY_TYPES.includes(v) ? v : null);
+
+route('GET', '/api/history', async ({ url }) => {
+  const q = clean(url.searchParams.get('q'), 300);
+  const opts = {
+    type: typeParam(url.searchParams.get('type')), status: statusParam(url.searchParams.get('status')),
+    projectId: url.searchParams.get('project') || null,
+    limit: Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 50)),
+  };
+  if (q) {
+    const hits = await searchHistory(q, opts);
+    return { q, entries: hits.map((h) => ({ ...entryForClient(h.entry), score: Math.round(h.score * 100) / 100, snippet: h.snippet })) };
+  }
+  return { entries: (await listEntries(opts)).map((e) => entryForClient(e)) };
+});
+
+route('GET', '/api/history/:projectId/:id', async ({ params }) => {
+  const e = await getEntry(params.projectId, params.id);
+  if (!e) throw new HttpError(404, 'History entry not found.');
+  return { entry: entryForClient(e, { full: true }) };
+});
+
+route('PATCH', '/api/history/:projectId/:id', async ({ req, user, params }) => {
+  const project = await getProject(params.projectId);
+  if (project ? !canAccessProject(user, project) : user.role !== 'admin') throw new HttpError(403, 'You do not have access to this entry.');
+  const b = await readJson(req, 10_000);
+  const updated = await updateEntry(params.projectId, params.id, {
+    ...(b.outcome !== undefined ? { outcome: b.outcome } : {}),
+    ...(b.outcomeStatus !== undefined ? { outcomeStatus: b.outcomeStatus } : {}),
+    ...(b.title !== undefined ? { title: b.title } : {}),
+  }, { user });
+  if (!updated) throw new HttpError(404, 'History entry not found.');
+  return { entry: entryForClient(updated, { full: true }) };
+});
+
+route('DELETE', '/api/history/:projectId/:id', async ({ user, params }) => {
+  const e = await getEntry(params.projectId, params.id);
+  if (!e) throw new HttpError(404, 'History entry not found.');
+  const project = await getProject(params.projectId);
+  if (!(user.role === 'admin' || e.userId === user.id || project?.ownerId === user.id)) throw new HttpError(403, 'Only the author, the project owner or an admin can delete this entry.');
+  await deleteEntry(params.projectId, params.id);
+  return { ok: true };
+});
+
+// ---- Tech Hub feed (admin) --------------------------------------------------------------------
+route('GET', '/api/admin/hub', async () => {
+  const configured = feedConfigured();
+  let host = '';
+  try { host = configured ? new URL(process.env.HUB_FEED_URL).host : ''; } catch {}
+  return { configured, host, status: await getFeedStatus() };
+}, { admin: true });
+
+route('POST', '/api/admin/hub/test', async ({ user }) => {
+  const r = await sendBatch([makeEvent('hub.test', { id: newId(), message: 'Test event from Spec Deep Search' }, { actor: user })]);
+  return { ...r, status: await getFeedStatus() };
+}, { admin: true });
+
+// Send everything that already exists (document details and history) to the Hub, in slices.
+route('POST', '/api/admin/hub/backfill', async ({ req, user }) => {
+  if (!feedConfigured()) throw new HttpError(400, 'The Hub feed is not configured. Set HUB_FEED_URL and HUB_API_KEY first.');
+  const b = await readJson(req, 10_000);
+  const [docs, projects, entries] = await Promise.all([listDocs({ readyOnly: true }), listProjects(), everyEntry()]);
+  const names = new Map(projects.map((p) => [p.id, p]));
+  const all = [
+    ...docs.map((d) => makeEvent('document.created', docMeta(d, names.get(d.projectId)?.name || ''), { actor: null, project: names.get(d.projectId) || null, at: d.createdAt })),
+    ...entries.map((e) => makeEvent('history.created', e, { project: { id: e.projectId, name: e.projectName }, at: e.createdAt })),
+  ];
+  let offset = Math.max(0, Number(b.offset) || 0);
+  const started = Date.now();
+  let sent = 0;
+  while (offset < all.length && Date.now() - started < 35_000) {
+    const slice = all.slice(offset, offset + 25);
+    const r = await sendBatch(slice, { timeoutMs: 8000 });
+    if (!r.ok) return { ok: false, error: r.error, total: all.length, offset, sent };
+    offset += slice.length;
+    sent += slice.length;
+  }
+  return { ok: true, total: all.length, offset, sent, done: offset >= all.length };
+}, { admin: true });
+
 // ---- entry point -----------------------------------------------------------------------
 export default async (req) => {
   try {
@@ -523,5 +679,7 @@ export default async (req) => {
     if (e instanceof HttpError) return json({ error: e.message }, e.status);
     console.error('Unhandled API error:', e);
     return json({ error: 'Something went wrong on the server.' }, 500);
+  } finally {
+    await flushFeed(); // let any Hub feed events finish before the function stops (never throws)
   }
 };

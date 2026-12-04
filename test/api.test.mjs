@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { kindOf, normalizeKind } from '../netlify/lib/data.mjs';
+import { openStore } from '../netlify/lib/store.mjs';
 
 let fake, api, dataDir, claudeCalls = [];
 
@@ -22,19 +23,50 @@ before(async () => {
     if (hasImage) return res.end(JSON.stringify({ content: [{ type: 'text', text: 'OCR TEXT: PART 2 PRODUCTS pull box 12 gauge' }], stop_reason: 'end_turn', usage: {} }));
 
     const last = body.messages[body.messages.length - 1];
-    const toolResult = Array.isArray(last.content) && last.content.find((b) => b.type === 'tool_result');
-    if (!toolResult) {
-      return res.end(JSON.stringify({
-        content: [
-          { type: 'thinking', thinking: '', signature: 'sig-1' },
-          { type: 'tool_use', id: 'toolu_1', name: 'search_specs', input: { query: 'pull box gauge', ...(JSON.stringify(body.messages).includes('KIND:other') ? { kind: 'other' } : {}) } },
-        ],
-        stop_reason: 'tool_use', usage: { input_tokens: 100, output_tokens: 20 },
-      }));
+    const system = (body.system || []).map((b) => b.text).join('\n');
+    const convo = JSON.stringify(body.messages);
+    const lastText = typeof last.content === 'string' ? last.content : '';
+    const toolResults = Array.isArray(last.content) ? last.content.filter((b) => b.type === 'tool_result') : [];
+    const reply = (content, stop = 'end_turn') => res.end(JSON.stringify({ content, stop_reason: stop, usage: stop === 'tool_use' ? { input_tokens: 100, output_tokens: 20 } : { input_tokens: 200, output_tokens: 30 } }));
+
+    // long report that needs a continuation call
+    if (lastText.startsWith('Continue exactly')) return reply([{ type: 'text', text: 'Part two.' }]);
+    if (!toolResults.length && convo.includes('LONGREPORT')) return reply([{ type: 'text', text: 'Part one. ' }], 'max_tokens');
+
+    if (!toolResults.length) {
+      const tu = (id, name, input) => ({ type: 'tool_use', id, name, input });
+      if (system.includes('MODE: SUBMITTAL PRE-REVIEW')) {
+        return reply([
+          tu('t1', 'search_submittal', { query: 'camera resolution' }),
+          tu('t2', 'search_specs', { query: 'camera resolution', kind: 'project' }),
+          tu('t3', 'search_specs', { query: 'camera resolution', kind: 'other' }),
+          tu('t4', 'search_history', { query: 'camera resolution' }),
+        ], 'tool_use');
+      }
+      if (system.includes('MODE: RFI ASSISTANT')) return reply([tu('t1', 'search_specs', { query: 'camera resolution' }), tu('t2', 'search_history', { query: 'camera resolution' })], 'tool_use');
+      if (system.includes('MODE: CONFLICT SCAN')) return reply([tu('t1', 'list_documents', { scope: 'project', kind: 'other' }), tu('t2', 'search_specs', { query: 'camera resolution' })], 'tool_use');
+      return reply([
+        { type: 'thinking', thinking: '', signature: 'sig-1' },
+        tu('toolu_1', 'search_specs', { query: 'pull box gauge', ...(convo.includes('KIND:other') ? { kind: 'other' } : {}) }),
+      ], 'tool_use');
     }
-    const id = (toolResult.content.match(/\[doc ([0-9a-f]{8})/) || [])[1];
+
+    const all = toolResults.map((b) => b.content).join('\n');
+    const idOf = (kind) => (all.match(new RegExp(`\\[doc ([0-9a-f]{8}) \\| ${kind}`)) || [])[1];
+    if (system.includes('MODE: SUBMITTAL PRE-REVIEW')) {
+      const sub = idOf('SUBMITTAL'), proj = idOf('PROJECT SPEC'), oth = idOf('OTHER SPEC');
+      const precedent = /Recorded outcome: (.*)/.exec(all)?.[1] || '';
+      return reply([{ type: 'text', text: `FIX BEFORE SUBMITTING: resolution conflict.\nSubmittal shows 2 MP [ref:${sub}:1]. Project spec needs 4 MP [ref:${proj}:1]. Other spec allows 2 MP [ref:${oth}:1].\nPrecedent: ${precedent}\nFake bad cite [ref:deadbeef:9].\n<meta>{"verdict":"fix","conflicts":1,"sections":["28 23 00"]}</meta>` }]);
+    }
+    if (system.includes('MODE: RFI ASSISTANT')) {
+      return reply([{ type: 'text', text: `Subject: Camera resolution\nThe project spec and owner standard differ.\n<meta>{"subject":"Camera resolution 4 MP vs 2 MP","conflicts":1,"sections":["28 23 00"]}</meta>` }]);
+    }
+    if (system.includes('MODE: CONFLICT SCAN')) {
+      return reply([{ type: 'text', text: `| # | Topic |\n|1|Camera resolution|\n<meta>{"conflicts":1,"sections":["28 23 00"]}</meta>` }]);
+    }
+    const id = (all.match(/\[doc ([0-9a-f]{8})/) || [])[1];
     const answer = id ? `Pull boxes use 12 gauge steel [ref:${id}:1]. Fake bad cite [ref:deadbeef:9].` : 'Nothing found.';
-    return res.end(JSON.stringify({ content: [{ type: 'text', text: answer }], stop_reason: 'end_turn', usage: { input_tokens: 200, output_tokens: 30 } }));
+    return reply([{ type: 'text', text: answer }]);
   });
   await new Promise((r) => fake.listen(0, '127.0.0.1', r));
 
@@ -206,6 +238,7 @@ test('archive toggle controls whether other projects are searched', async () => 
 test('kind helpers: unknown or missing kind counts as a project spec', () => {
   assert.equal(kindOf({}), 'project');
   assert.equal(kindOf({ kind: 'other' }), 'other');
+  assert.equal(kindOf({ kind: 'submittal' }), 'submittal');
   assert.equal(kindOf({ kind: 'junk' }), 'project');
   assert.equal(normalizeKind('other'), 'other');
   assert.equal(normalizeKind(undefined), 'project');
@@ -270,6 +303,323 @@ test('chat labels each source as a project spec or other spec and can filter by 
   assert.doesNotMatch(only, /PROJECT SPEC/);
   assert.equal(filtered.rounds[0].events[0].kind, 'other');
   assert.deepEqual(filtered.final.message.sources.map((s) => s.docId), [otherId]);
+});
+
+test('specs can be checked on and off for a project; the company archive keeps them', async () => {
+  const proj = (await call('POST', '/api/projects', { cookie: admin, body: { name: 'Toggle Job', shared: true } })).data.project;
+  const P = await upload(admin, proj.id, '26 05 33 Raceway.pdf', [{ p: 1, text: 'Pull box gauge: 12 gauge steel.' }]);
+  const O = await upload(admin, proj.id, 'Owner Standard.pdf', [{ p: 1, text: 'Pull box gauge: 14 gauge steel is acceptable.' }], 'other');
+  const docsOf = async () => (await call('GET', `/api/projects/${proj.id}`, { cookie: admin })).data.documents;
+  assert.ok((await docsOf()).every((d) => d.enabled === true), 'every spec is in use by default');
+
+  // anyone who can open the shared project may check specs off; bad bodies are refused
+  assert.equal((await call('PATCH', `/api/projects/${proj.id}/documents`, { cookie: member, body: { ids: [P.id] } })).status, 400);
+  assert.equal((await call('PATCH', `/api/projects/${proj.id}/documents`, { cookie: member, body: { enabled: false } })).status, 400);
+  const off = await call('PATCH', `/api/projects/${proj.id}/documents`, { cookie: member, body: { ids: [P.id], enabled: false } });
+  assert.equal(off.status, 200);
+  assert.deepEqual(off.data.changed, [P.id]);
+  const again = await call('PATCH', `/api/projects/${proj.id}/documents`, { cookie: member, body: { ids: [P.id], enabled: false } });
+  assert.deepEqual(again.data.changed, []); // nothing to change
+  assert.deepEqual((await docsOf()).map((d) => [d.id, d.enabled]).sort(), [[P.id, false], [O.id, true]].sort());
+
+  // the project's own chat now ignores the switched-off spec
+  const chat = (await call('POST', `/api/projects/${proj.id}/chats`, { cookie: admin, body: { useArchive: false } })).data.chat;
+  claudeCalls = [];
+  await ask(chat.id, admin, 'pull box gauge?');
+  const seen = claudeCalls[1].messages[2].content[0].content;
+  assert.match(seen, /OTHER SPEC/);
+  assert.doesNotMatch(seen, /PROJECT SPEC/);
+
+  // ...but it is still in the company archive
+  assert.ok((await call('GET', '/api/archive/documents', { cookie: admin })).data.documents.some((d) => d.id === P.id));
+  assert.ok((await call('GET', '/api/archive/search?q=pull%20box%20gauge', { cookie: admin })).data.results.some((r) => r.docId === P.id));
+
+  // switch a whole type off: nothing is left, and the model is told why
+  const byKind = await call('PATCH', `/api/projects/${proj.id}/documents`, { cookie: admin, body: { kind: 'other', enabled: false } });
+  assert.deepEqual(byKind.data.changed, [O.id]);
+  const chat2 = (await call('POST', `/api/projects/${proj.id}/chats`, { cookie: admin, body: { useArchive: false } })).data.chat;
+  claudeCalls = [];
+  await ask(chat2.id, admin, 'pull box gauge?');
+  assert.match(claudeCalls[1].messages[2].content[0].content, /checked for use on the Project setup page/);
+
+  // switch everything back on
+  for (const kind of ['project', 'other']) await call('PATCH', `/api/projects/${proj.id}/documents`, { cookie: admin, body: { kind, enabled: true } });
+  assert.ok((await docsOf()).every((d) => d.enabled === true));
+
+  // a private project cannot be changed by someone who cannot open it
+  const priv = (await call('POST', '/api/projects', { cookie: admin, body: { name: 'Private Toggle' } })).data.project;
+  assert.equal((await call('PATCH', `/api/projects/${priv.id}/documents`, { cookie: member, body: { kind: 'project', enabled: false } })).status, 403);
+
+  // a plain chat can be created with its first question, which the browser sends when it opens
+  const started = (await call('POST', `/api/projects/${proj.id}/chats`, { cookie: admin, body: { startText: 'What gauge for pull boxes?' } })).data.chat;
+  assert.equal(started.startText, 'What gauge for pull boxes?');
+  assert.equal(started.mode, 'chat');
+  for (const id of [proj.id, priv.id]) assert.equal((await call('DELETE', `/api/projects/${id}`, { cookie: admin })).status, 200);
+});
+
+test('store.update serializes concurrent read-modify-write (no lost updates)', async () => {
+  const st = openStore('sds-test-counter');
+  await Promise.all(Array.from({ length: 25 }, () => st.update('counter', (cur) => ({ n: (cur?.n || 0) + 1 }))));
+  assert.equal((await st.getJSON('counter')).n, 25);
+});
+
+test('every finished answer is logged to the company history, with its sources', async () => {
+  const list = (await call('GET', '/api/history', { cookie: member })).data.entries;
+  const q = list.find((e) => /gauge steel for pull boxes/.test(e.title));
+  assert.ok(q, 'the earlier question was logged');
+  assert.equal(q.type, 'question');
+  assert.equal(q.projectName, 'Yale OML');
+  const full = (await call('GET', `/api/history/${q.projectId}/${q.id}`, { cookie: member })).data.entry;
+  assert.match(full.answer, /12 gauge/);
+  assert.deepEqual(full.sources, [{ docId, page: 1 }]);
+  assert.ok(full.sections.includes('26 05 33'));
+});
+
+test('guided chats validate their inputs', async () => {
+  const bareProject = (await call('POST', '/api/projects', { cookie: admin, body: { name: 'Validation Job' } })).data.project;
+  const spec = await upload(admin, bareProject.id, '26 05 33 Raceway.pdf', [{ p: 1, text: 'Conduit text.' }]);
+  const noDoc = await call('POST', `/api/projects/${bareProject.id}/chats`, { cookie: admin, body: { mode: 'submittal_review' } });
+  assert.equal(noDoc.status, 400);
+  const specAsSubmittal = await call('POST', `/api/projects/${bareProject.id}/chats`, { cookie: admin, body: { mode: 'submittal_review', docId: spec.id } });
+  assert.equal(specAsSubmittal.status, 400); // a spec is not a submittal
+  const emptyRfi = await call('POST', `/api/projects/${bareProject.id}/chats`, { cookie: admin, body: { mode: 'rfi' } });
+  assert.equal(emptyRfi.status, 400);
+  const plain = (await call('POST', `/api/projects/${bareProject.id}/chats`, { cookie: admin, body: { mode: 'bogus' } })).data.chat;
+  assert.equal(plain.mode, 'chat');
+  assert.equal(plain.startText, undefined);
+  await call('DELETE', `/api/projects/${bareProject.id}`, { cookie: admin });
+});
+
+test('Hub feed is off until configured', async () => {
+  const cfg = (await call('GET', '/api/admin/hub', { cookie: admin })).data;
+  assert.equal(cfg.configured, false);
+  assert.equal((await call('POST', '/api/admin/hub/backfill', { cookie: admin, body: {} })).status, 400);
+  assert.equal((await call('GET', '/api/admin/hub', { cookie: member })).status, 403);
+});
+
+let camera = {}; // shared by the scenario tests below
+
+test('RFI assistant: drafts an RFI, logs it, and the team records the answer', async () => {
+  const oml = (await call('POST', '/api/projects', { cookie: admin, body: { name: 'Old Hospital', shared: true } })).data.project;
+  const projSpec = await upload(admin, oml.id, '28 23 00 Video Surveillance.pdf', [{ p: 1, text: 'Cameras shall have 4 MP resolution minimum.' }]);
+  const ownerSpec = await upload(admin, oml.id, 'Yale Video Standard.pdf', [{ p: 1, text: 'Owner standard: cameras shall be 2 MP resolution or better.' }], 'other');
+  assert.equal(ownerSpec.kind, 'other');
+  camera.oml = oml;
+
+  const rfiChat = (await call('POST', `/api/projects/${oml.id}/chats`, { cookie: admin, body: { mode: 'rfi', notes: 'Camera submittal returned: spec says 4 MP but the owner standard says 2 MP' } })).data.chat;
+  assert.equal(rfiChat.mode, 'rfi');
+  assert.match(rfiChat.startText, /Help me with this RFI/);
+  assert.match(rfiChat.startText, /owner standard says 2 MP/);
+  assert.equal(rfiChat.useArchive, false);
+
+  const out = await ask(rfiChat.id, admin, rfiChat.startText);
+  assert.equal(out.status, 200, JSON.stringify(out.final));
+  const msg = out.final.message;
+  assert.doesNotMatch(msg.text, /<meta>/); // the machine-readable line is stripped
+  assert.equal(msg.meta.subject, 'Camera resolution 4 MP vs 2 MP');
+  assert.ok(msg.historyId);
+  const saved = (await call('GET', `/api/chats/${rfiChat.id}`, { cookie: admin })).data.chat;
+  assert.equal(saved.title, 'RFI: Camera resolution 4 MP vs 2 MP');
+  assert.ok(!saved.startText);
+
+  const entry = (await call('GET', `/api/history/${oml.id}/${msg.historyId}`, { cookie: admin })).data.entry;
+  assert.equal(entry.type, 'rfi');
+  assert.equal(entry.title, 'RFI: Camera resolution 4 MP vs 2 MP');
+  assert.equal(entry.flags.conflicts, 1);
+  assert.ok(entry.sections.includes('28 23 00'));
+  assert.equal(entry.outcomeStatus, '');
+
+  // later, the team records how the design team answered
+  const rec = await call('PATCH', `/api/history/${oml.id}/${msg.historyId}`, { cookie: admin, body: {
+    outcomeStatus: 'answered', outcome: 'Architect: the owner standard governs, 2 MP cameras are acceptable. Submittal approved on resubmittal.',
+  } });
+  assert.equal(rec.status, 200);
+  assert.equal(rec.data.entry.outcomeStatus, 'answered');
+  assert.equal(rec.data.entry.outcomeBy, 'Administrator');
+  const bad = await call('PATCH', `/api/history/${oml.id}/${msg.historyId}`, { cookie: admin, body: { outcomeStatus: 'nonsense' } });
+  assert.equal(bad.data.entry.outcomeStatus, ''); // unknown statuses are cleared, not stored
+  await call('PATCH', `/api/history/${oml.id}/${msg.historyId}`, { cookie: admin, body: { outcomeStatus: 'answered' } });
+
+  // history search finds it by topic and by outcome words
+  const found = (await call('GET', '/api/history?q=owner%20standard%20governs', { cookie: member })).data.entries;
+  assert.equal(found[0].id, msg.historyId);
+  assert.equal((await call('GET', '/api/history?q=camera&type=rfi', { cookie: member })).data.entries.length, 1);
+  assert.equal((await call('GET', '/api/history?q=camera&type=submittal_review', { cookie: member })).data.entries.length, 0);
+  assert.equal((await call('GET', '/api/history?status=answered', { cookie: member })).data.entries.length, 1);
+  camera.rfiEntry = msg.historyId;
+  camera.projSpec = projSpec;
+});
+
+test('submittal pre-review: reads the package, labels sources, and surfaces the earlier RFI outcome', async () => {
+  const job = (await call('POST', '/api/projects', { cookie: admin, body: { name: 'New Hospital' } })).data.project; // private
+  const projSpec = await upload(admin, job.id, '28 23 00 Video Surveillance.pdf', [{ p: 1, text: 'Cameras shall be 4 MP resolution minimum.' }]);
+  const ownerSpec = await upload(admin, job.id, 'Owner Standards Video.pdf', [{ p: 1, text: 'Owner standard: cameras 2 MP resolution or better.' }], 'other');
+  const sub = await upload(admin, job.id, '28 23 00 Camera Submittal.pdf', [{ p: 1, text: 'Axis P3265 camera 2 MP resolution 1920x1080 approved models.' }], 'submittal');
+  assert.equal(sub.kind, 'submittal');
+  Object.assign(camera, { job, sub, projSpec, ownerSpec });
+
+  // a submittal is not a spec: not in the archive, not in archive search
+  const arch = (await call('GET', '/api/archive/documents', { cookie: admin })).data.documents;
+  assert.ok(!arch.some((d) => d.id === sub.id));
+  assert.equal((await call('GET', '/api/archive/search?q=Axis%20P3265', { cookie: admin })).data.results.length, 0);
+  // and only people who can open the (private) project may read it; specs stay readable
+  assert.equal((await call('GET', `/api/documents/${sub.id}/pages/1`, { cookie: member })).status, 403);
+  assert.equal((await call('GET', `/api/documents/${sub.id}/parts/0`, { cookie: member })).status, 403);
+  assert.equal((await call('GET', `/api/documents/${projSpec.id}/pages/1`, { cookie: member })).status, 200);
+  assert.equal((await call('POST', `/api/projects/${job.id}/chats`, { cookie: member, body: { mode: 'submittal_review', docId: sub.id } })).status, 403);
+
+  const review = (await call('POST', `/api/projects/${job.id}/chats`, { cookie: admin, body: { mode: 'submittal_review', docId: sub.id, notes: 'Axis cameras' } })).data.chat;
+  assert.equal(review.subjectDocId, sub.id);
+  assert.match(review.startText, /28 23 00 Camera Submittal/);
+  assert.match(review.startText, /Notes from me: Axis cameras/);
+
+  claudeCalls = [];
+  const rv = await ask(review.id, admin, review.startText);
+  assert.equal(rv.status, 200, JSON.stringify(rv.final));
+  // the mode prompt names the subject, and the submittal tool is offered
+  assert.match(claudeCalls[0].system[1].text, /SUBMITTAL PRE-REVIEW/);
+  assert.match(claudeCalls[0].system[1].text, new RegExp(sub.id));
+  assert.ok(claudeCalls[0].tools.some((t) => t.name === 'search_submittal'));
+  assert.ok(claudeCalls[0].tools.some((t) => t.name === 'search_history'));
+
+  const results = claudeCalls[1].messages.at(-1).content.map((b) => b.content).join('\n');
+  assert.match(results, /SUBMITTAL \| 28 23 00 Camera Submittal/);
+  assert.match(results, /PROJECT SPEC \| 28 23 00 Video Surveillance/);
+  assert.match(results, /OTHER SPEC \| Owner Standards Video/);
+  // company history: the RFI from the earlier job, with its recorded outcome
+  assert.match(results, /RFI \| Old Hospital/);
+  assert.match(results, /Recorded outcome: Architect: the owner standard governs/);
+
+  const m = rv.final.message;
+  assert.match(m.text, /^FIX BEFORE SUBMITTING/);
+  assert.doesNotMatch(m.text, /<meta>/);
+  assert.equal(m.meta.verdict, 'fix');
+  assert.deepEqual(new Set(m.sources.map((x) => x.docId)), new Set([sub.id, projSpec.id, ownerSpec.id])); // fabricated cite dropped
+
+  const entry = (await call('GET', '/api/history?type=submittal_review', { cookie: admin })).data.entries[0];
+  assert.equal(entry.title, 'Submittal review: 28 23 00 Camera Submittal');
+  assert.equal(entry.flags.verdict, 'fix');
+  assert.equal(entry.flags.conflicts, 1);
+  assert.equal(entry.flags.submittalId, sub.id);
+  assert.equal(entry.projectName, 'New Hospital');
+
+  // "Draft RFI from this review": a new RFI chat opened with the review text
+  const fromReview = (await call('POST', `/api/projects/${job.id}/chats`, { cookie: admin, body: { mode: 'rfi', startText: `Draft an RFI from this review:\n\n${m.text}` } })).data.chat;
+  assert.match(fromReview.startText, /^Draft an RFI from this review/);
+});
+
+test('conflict scan compares other specs with project specs and never reads submittals', async () => {
+  const { job } = camera;
+  const scan = (await call('POST', `/api/projects/${job.id}/chats`, { cookie: admin, body: { mode: 'conflict_scan', notes: 'video surveillance' } })).data.chat;
+  assert.match(scan.startText, /Focus: video surveillance/);
+  claudeCalls = [];
+  const sc = await ask(scan.id, admin, scan.startText);
+  assert.equal(sc.status, 200, JSON.stringify(sc.final));
+  assert.match(claudeCalls[0].system[1].text, /CONFLICT SCAN/);
+  assert.ok(!claudeCalls[0].tools.some((t) => t.name === 'search_submittal'));
+  const results = claudeCalls[1].messages.at(-1).content.map((b) => b.content).join('\n');
+  assert.match(results, /OTHER SPEC/);
+  assert.doesNotMatch(results, /SUBMITTAL/); // the package is not part of spec searches
+  assert.equal(sc.final.message.meta.conflicts, 1);
+  const entry = (await call('GET', '/api/history?type=conflict_scan', { cookie: admin })).data.entries[0];
+  assert.equal(entry.title, 'Conflict scan: video surveillance');
+});
+
+test('long reports continue in a follow-up call and are joined', async () => {
+  const chat = (await call('POST', `/api/projects/${camera.job.id}/chats`, { cookie: admin, body: {} })).data.chat;
+  claudeCalls = [];
+  const out = await ask(chat.id, admin, 'LONGREPORT please');
+  assert.equal(out.status, 200, JSON.stringify(out.final));
+  assert.equal(out.rounds.length, 2);
+  assert.equal(out.final.message.text, 'Part one. Part two.');
+  const msgs = claudeCalls[1].messages;
+  assert.equal(msgs.at(-2).role, 'assistant');
+  assert.equal(msgs.at(-2).content, 'Part one. ');
+  assert.match(msgs.at(-1).content, /^Continue exactly/);
+});
+
+test('history permissions: private project entries are editable only by people who can open the project', async () => {
+  const entry = (await call('GET', '/api/history?type=submittal_review', { cookie: admin })).data.entries[0];
+  // everyone can read and search company history (that is the point) ...
+  assert.equal((await call('GET', `/api/history/${entry.projectId}/${entry.id}`, { cookie: member })).status, 200);
+  // ... but only people with access to the project may change or delete it
+  assert.equal((await call('PATCH', `/api/history/${entry.projectId}/${entry.id}`, { cookie: member, body: { outcome: 'nope' } })).status, 403);
+  assert.equal((await call('DELETE', `/api/history/${entry.projectId}/${entry.id}`, { cookie: member })).status, 403);
+  assert.equal((await call('PATCH', `/api/history/${entry.projectId}/${entry.id}`, { cookie: admin, body: { outcomeStatus: 'revise_resubmit', outcome: 'GC returned it: 4 MP required.' } })).status, 200);
+});
+
+test('Hub feed: events are posted with the key, failures never break the app, backfill resends everything', async () => {
+  const received = [];
+  let hubStatus = 200;
+  const hub = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    received.push({ headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+    res.statusCode = hubStatus;
+    res.end('{}');
+  });
+  await new Promise((r) => hub.listen(0, '127.0.0.1', r));
+  process.env.HUB_FEED_URL = `http://127.0.0.1:${hub.address().port}/feed`;
+  process.env.HUB_API_KEY = 'hub-key-123';
+  try {
+    assert.equal((await call('GET', '/api/admin/hub', { cookie: admin })).data.configured, true);
+
+    // a new document and a new answer each send an event
+    const extra = await upload(admin, camera.oml.id, '28 20 00 Access Control.pdf', [{ p: 1, text: 'Card readers shall be OSDP.' }]);
+    const chat = (await call('POST', `/api/projects/${camera.oml.id}/chats`, { cookie: admin, body: { useArchive: false } })).data.chat;
+    await ask(chat.id, admin, 'What gauge for pull boxes?');
+    const events = received.flatMap((r) => r.body.events);
+    assert.ok(events.some((e) => e.event === 'document.created' && e.data.id === extra.id && e.data.kind === 'project'));
+    assert.ok(events.some((e) => e.event === 'history.created' && /gauge for pull boxes/.test(e.data.title)));
+    const first = received[0];
+    assert.equal(first.headers.authorization, 'Bearer hub-key-123');
+    assert.equal(first.body.schema, 'dinto.hub.event/1');
+    assert.equal(first.body.app, 'spec-deep-search');
+    assert.ok(events.every((e) => !JSON.stringify(e).includes('%PDF')), 'file contents are never sent');
+
+    // editing an outcome sends an update
+    received.length = 0;
+    await call('PATCH', `/api/history/${camera.oml.id}/${camera.rfiEntry}`, { cookie: admin, body: { outcome: 'Architect confirmed in writing.' } });
+    assert.ok(received.flatMap((r) => r.body.events).some((e) => e.event === 'history.updated' && /confirmed in writing/.test(e.data.outcome)));
+
+    const test_ = (await call('POST', '/api/admin/hub/test', { cookie: admin })).data;
+    assert.equal(test_.ok, true);
+    const st = (await call('GET', '/api/admin/hub', { cookie: admin })).data.status;
+    assert.ok(st.lastOkAt && st.okCount >= 3);
+
+    // backfill: every document and history entry, in slices
+    received.length = 0;
+    const bf = (await call('POST', '/api/admin/hub/backfill', { cookie: admin, body: {} })).data;
+    assert.equal(bf.ok, true);
+    assert.equal(bf.done, true);
+    const sent = received.flatMap((r) => r.body.events);
+    assert.equal(sent.length, bf.total);
+    assert.ok(sent.some((e) => e.event === 'document.created') && sent.some((e) => e.event === 'history.created'));
+    assert.ok(received.every((r) => r.body.events.length <= 25));
+
+    // a failing Hub never breaks answering; the failure is recorded for the Admin page
+    hubStatus = 500;
+    const out = await ask(chat.id, admin, 'What gauge for pull boxes again?');
+    assert.equal(out.status, 200);
+    const st2 = (await call('GET', '/api/admin/hub', { cookie: admin })).data.status;
+    assert.ok(st2.failCount >= 1);
+    assert.match(st2.lastError, /500/);
+  } finally {
+    delete process.env.HUB_FEED_URL;
+    delete process.env.HUB_API_KEY;
+    hub.close();
+  }
+});
+
+test('history outlives its project; clean up the scenario projects', async () => {
+  const before = (await call('GET', '/api/history?q=camera', { cookie: admin })).data.entries.length;
+  assert.ok(before >= 2);
+  for (const id of [camera.job.id, camera.oml.id]) assert.equal((await call('DELETE', `/api/projects/${id}`, { cookie: admin })).status, 200);
+  assert.equal((await call('GET', '/api/history?q=camera', { cookie: admin })).data.entries.length, before);
+  // the author or an admin can still remove a bad entry
+  const e = (await call('GET', `/api/history?q=camera&type=rfi`, { cookie: admin })).data.entries[0];
+  assert.equal((await call('DELETE', `/api/history/${e.projectId}/${e.id}`, { cookie: admin })).status, 200);
+  assert.equal((await call('GET', `/api/history/${e.projectId}/${e.id}`, { cookie: admin })).status, 404);
 });
 
 test('deleting a document removes it from search; project delete cascades', async () => {

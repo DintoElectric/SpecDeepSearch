@@ -68,18 +68,23 @@ export async function deleteProjectCascade(project) {
 export const getDoc = (id) => docs().getJSON(`d/${id}`);
 export const saveDoc = (d) => docs().setJSON(`d/${d.id}`, d);
 
-// Every document is either a "project" spec (the job's own contract specifications) or an
-// "other" spec (reference material: owner design standards, company guidelines, and so on).
+// Every document has a kind:
+//   "project"   the job's own contract specifications
+//   "other"     reference material (owner design standards, company guidelines, ...)
+//   "submittal" the contractor's own submittal package, kept for pre-review. Submittals are NOT specs:
+//               they stay out of spec searches and the company archive.
 // Documents saved before this field existed count as project specs.
-export const DOC_KINDS = ['project', 'other'];
-export const kindOf = (d) => (d && d.kind === 'other' ? 'other' : 'project');
+export const DOC_KINDS = ['project', 'other', 'submittal'];
+export const kindOf = (d) => (d && DOC_KINDS.includes(d.kind) ? d.kind : 'project');
 export const normalizeKind = (k) => (DOC_KINDS.includes(k) ? k : 'project');
+export const isSpec = (d) => kindOf(d) !== 'submittal';
 
-export async function listDocs({ projectId = null, readyOnly = false, kind = null } = {}) {
+export async function listDocs({ projectId = null, readyOnly = false, kind = null, specsOnly = false } = {}) {
   let all = await getAll(docs(), 'd/');
   if (projectId) all = all.filter((d) => d.projectId === projectId);
   if (readyOnly) all = all.filter((d) => d.status === 'ready');
   if (kind) all = all.filter((d) => kindOf(d) === kind);
+  if (specsOnly) all = all.filter(isSpec);
   return all.sort((a, b) => String(a.title).localeCompare(String(b.title), undefined, { numeric: true }));
 }
 
@@ -145,6 +150,7 @@ export async function saveChat(chat) {
     title: chat.title,
     userId: chat.userId,
     userName: chat.userName,
+    mode: chat.mode || 'chat',
     createdAt: chat.createdAt,
     updatedAt: chat.updatedAt,
     messageCount: chat.messages.length,

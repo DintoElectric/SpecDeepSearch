@@ -1,11 +1,16 @@
-// App shell and router. Hash routes:  #/  #/p/:project  #/p/:project/c/:chat  #/archive  #/admin
+// App shell and router. Hash routes:
+//   #/  #/archive  #/history  #/admin
+//   #/p/:project (chat)  #/p/:project/c/:chat  #/p/:project/setup  #/p/:project/rfi  #/p/:project/submittals
 import { api } from './api.js';
 import { clear, formModal, h, icon, toast, fill } from './ui.js';
 import { renderForcePassword, renderLogin } from './views/login.js';
 import { projectsView } from './views/projects.js';
-import { projectView } from './views/project.js';
+import { setupView } from './views/setup.js';
+import { rfiView } from './views/rfi.js';
+import { submittalsView } from './views/submittals.js';
 import { chatView } from './views/chat.js';
 import { archiveView } from './views/archive.js';
+import { historyView } from './views/history.js';
 import { adminView } from './views/admin.js';
 
 const root = document.getElementById('app');
@@ -68,6 +73,7 @@ function shell(active) {
       h('nav', { class: 'nav' },
         link('#/', 'Projects', 'folder', 'projects'),
         link('#/archive', 'Archive', 'archive', 'archive'),
+        link('#/history', 'History', 'clock', 'history'),
         state.user.role === 'admin' ? link('#/admin', 'Admin', 'users', 'admin') : null),
       h('div', { class: 'spacer' }),
       h('button', { class: 'btn small ghost', type: 'button', onclick: changePasswordDialog, title: 'Change password' }, icon('lock', 14), state.user.displayName),
@@ -90,9 +96,13 @@ async function render() {
   let view;
   let active = 'projects';
   if (parts[0] === 'archive') { view = (el) => archiveView(el, ctx); active = 'archive'; }
+  else if (parts[0] === 'history') { view = (el) => historyView(el, ctx); active = 'history'; }
   else if (parts[0] === 'admin' && state.user.role === 'admin') { view = (el) => adminView(el, ctx); active = 'admin'; }
   else if (parts[0] === 'p' && parts[1] && parts[2] === 'c' && parts[3]) view = (el) => chatView(el, ctx, parts[1], parts[3]);
-  else if (parts[0] === 'p' && parts[1]) view = (el) => projectView(el, ctx, parts[1]);
+  else if (parts[0] === 'p' && parts[1] && parts[2] === 'setup') view = (el) => setupView(el, ctx, parts[1]);
+  else if (parts[0] === 'p' && parts[1] && parts[2] === 'rfi') view = (el) => rfiView(el, ctx, parts[1]);
+  else if (parts[0] === 'p' && parts[1] && parts[2] === 'submittals') view = (el) => submittalsView(el, ctx, parts[1]);
+  else if (parts[0] === 'p' && parts[1]) view = (el) => chatView(el, ctx, parts[1], null);
   else view = (el) => projectsView(el, ctx);
 
   const content = shell(active);

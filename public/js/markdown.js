@@ -24,7 +24,7 @@ export function renderAnswer(text, docMap) {
   const withChips = String(text).replace(REF, (_, id, page) => {
     const doc = docMap.get(id);
     if (!doc) return `<span class="cite dead" title="Source no longer available">source · p.${page}</span>`;
-    return `<a href="#" class="cite" data-doc="${id}" data-page="${page}" title="${esc(doc.title)}${doc.kind === 'other' ? ' [other spec]' : ''} (page ${page})">${esc(citeLabel(doc, page))}</a>`;
+    return `<a href="#" class="cite" data-doc="${id}" data-page="${page}" title="${esc(doc.title)}${doc.kind === 'other' ? ' [other spec]' : doc.kind === 'submittal' ? ' [submittal]' : ''} (page ${page})">${esc(citeLabel(doc, page))}</a>`;
   });
   const html = marked.parse(withChips, { gfm: true, breaks: false });
   return DOMPurify.sanitize(html, { ADD_ATTR: ['data-doc', 'data-page'], FORBID_TAGS: ['style', 'form', 'input', 'textarea', 'button'] });

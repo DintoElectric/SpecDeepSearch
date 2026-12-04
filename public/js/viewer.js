@@ -78,7 +78,7 @@ export function openViewer({ docId, page = 1, terms = [] }) {
         : null,
     );
     fill(content, 
-      h('div', { class: 'viewer-head' }, h('strong', {}, doc.title), doc.kind === 'other' ? h('span', { class: 'badge accent' }, 'Other spec') : null, h('span', { class: 'muted' }, [doc.section, doc.projectName].filter(Boolean).join(' · '))),
+      h('div', { class: 'viewer-head' }, h('strong', {}, doc.title), doc.kind === 'other' ? h('span', { class: 'badge accent' }, 'Other spec') : doc.kind === 'submittal' ? h('span', { class: 'badge' }, 'Submittal') : null, h('span', { class: 'muted' }, [doc.section, doc.projectName].filter(Boolean).join(' · '))),
       nav,
       data.ocr ? h('div', { class: 'notice warn' }, 'This page was scanned. The text below was read by OCR, so double-check numbers against the original PDF.') : null,
       h('pre', { class: 'page-text' }, data.text ? highlight(data.text, terms) : '(No text was found on this page.)'),

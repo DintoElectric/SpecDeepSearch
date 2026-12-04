@@ -1,5 +1,5 @@
 import { api } from '../api.js';
-import { clear, confirmDialog, errorBox, fmtDate, formModal, h, icon, spinner, toast, fill } from '../ui.js';
+import { clear, confirmDialog, errorBox, fmtDate, formModal, h, icon, spinner, timeAgo, toast, fill } from '../ui.js';
 
 export async function adminView(el, ctx) {
   el.className = 'page';
@@ -95,6 +95,53 @@ export async function adminView(el, ctx) {
     }
   }
 
+  // ---- Tech Hub feed ----
+  const hubBody = h('div', {});
+  async function drawHub() {
+    let hub;
+    try {
+      hub = await api.hub();
+    } catch (e) {
+      fill(hubBody, errorBox(e.message));
+      return;
+    }
+    const st = hub.status || {};
+    const msg = h('small', { class: 'muted block', style: 'margin-top:0.5rem' });
+    const test = h('button', { class: 'btn small', type: 'button', onclick: async () => {
+      msg.textContent = 'Sending…';
+      try {
+        const r = await api.hubTest();
+        msg.textContent = r.ok ? 'The Hub accepted the test event.' : `Not delivered: ${r.error}`;
+        await drawHub();
+      } catch (e) {
+        msg.textContent = e.message;
+      }
+    } }, 'Send a test event');
+    const backfill = h('button', { class: 'btn small', type: 'button', onclick: async () => {
+      try {
+        let offset = 0;
+        for (;;) {
+          const r = await api.hubBackfill(offset);
+          offset = r.offset;
+          msg.textContent = r.ok ? `Sent ${offset} of ${r.total}${r.done ? '. Done.' : '…'}` : `Stopped at ${offset} of ${r.total}: ${r.error}`;
+          if (!r.ok || r.done) break;
+        }
+        await drawHub();
+      } catch (e) {
+        msg.textContent = e.message;
+      }
+    } }, 'Send everything so far');
+    fill(hubBody,
+      h('div', { class: 'stats' },
+        hub.configured ? h('span', { class: 'badge good' }, `Connected to ${hub.host}`) : h('span', { class: 'badge' }, 'Not configured'),
+        st.lastOkAt ? h('span', {}, `Last delivered ${timeAgo(st.lastOkAt)} (${st.okCount || 0} events)`) : null,
+        st.lastErrorAt ? h('span', { class: 'badge warn' }, `Last problem ${timeAgo(st.lastErrorAt)}: ${st.lastError}`) : null),
+      hub.configured
+        ? h('div', { class: 'row', style: 'margin-top:0.7rem' }, test, backfill)
+        : h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Set HUB_FEED_URL and HUB_API_KEY in the Netlify environment variables to send document details, questions, reviews, RFIs and recorded outcomes to the Dinto Technologies Hub. Spec file contents are never sent.'),
+      msg);
+  }
+
   fill(el, 
     h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', {}, 'Admin'), h('p', { class: 'muted' }, 'Manage who can sign in. There is no public sign-up.')),
       h('button', { class: 'btn primary', type: 'button', onclick: addUser }, icon('plus'), 'Add user')),
@@ -109,6 +156,10 @@ export async function adminView(el, ctx) {
         h('button', { class: 'btn small', type: 'button', onclick: reindex }, 'Rebuild search index'),
         reindexStatus),
       h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Use after an update that changes how search works. It re-reads the stored page text; no files are re-uploaded.')),
+    h('section', { class: 'card', style: 'margin-top:1.1rem' },
+      h('div', { class: 'card-head' }, h('h2', {}, 'Dinto Technologies Hub feed')),
+      hubBody),
   );
   drawUsers();
+  drawHub();
 }

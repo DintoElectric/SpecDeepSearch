@@ -5,7 +5,7 @@ export function newProjectDialog(navigate) {
   formModal({
     title: 'New project',
     submitLabel: 'Create project',
-    intro: 'A project holds the specs for one job and the chats you have about them.',
+    intro: 'A project holds the specs for one job, the chat about them, and its RFI and submittal reviews. You will land on Project setup to upload the specs.',
     fields: [
       { name: 'name', label: 'Project name', placeholder: 'e.g. Yale Osborn Memorial Labs' },
       { name: 'description', label: 'Description (optional)', type: 'textarea' },
@@ -16,7 +16,7 @@ export function newProjectDialog(navigate) {
     ],
     onSubmit: async (data) => {
       const { project } = await api.createProject(data);
-      navigate(`#/p/${project.id}`);
+      navigate(`#/p/${project.id}/setup`);
     },
   });
 }
@@ -49,6 +49,6 @@ export async function projectsView(el, ctx) {
             h('span', {}, `${p.pageCount} pages`),
             h('span', {}, `Owner: ${p.ownerName}`),
             h('span', {}, `Updated ${fmtDate(p.updatedAt)}`)))))
-      : emptyState('No projects yet', 'Create a project, upload its specifications, then start a chat.', h('button', { class: 'btn primary', type: 'button', onclick: () => newProjectDialog(ctx.navigate) }, icon('plus'), 'Create your first project')),
+      : emptyState('No projects yet', 'Create a project, upload its specifications on Project setup, then chat, review RFIs and pre-review submittals.', h('button', { class: 'btn primary', type: 'button', onclick: () => newProjectDialog(ctx.navigate) }, icon('plus'), 'Create your first project')),
   );
 }

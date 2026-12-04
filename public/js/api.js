@@ -57,6 +57,7 @@ export const api = {
   finalizeDoc: (docId, body) => request('POST', `/documents/${docId}/finalize`, { body }),
   ocr: (image, signal) => request('POST', '/ocr', { body: { image, mediaType: 'image/jpeg' }, signal }),
   docPage: (docId, p) => request('GET', `/documents/${docId}/pages/${p}`),
+  setSpecsEnabled: (projectId, body) => request('PATCH', `/projects/${projectId}/documents`, { body }),
   updateDoc: (id, body) => request('PATCH', `/documents/${id}`, { body }),
   deleteDoc: (id) => request('DELETE', `/documents/${id}`),
 
@@ -68,4 +69,13 @@ export const api = {
   updateChat: (id, body) => request('PATCH', `/chats/${id}`, { body }),
   deleteChat: (id) => request('DELETE', `/chats/${id}`),
   turn: (id, body) => request('POST', `/chats/${id}/turn`, { body }),
+
+  history: (params = {}) => request('GET', `/history?${new URLSearchParams(Object.entries(params).filter(([, v]) => v)).toString()}`),
+  historyEntry: (projectId, id) => request('GET', `/history/${projectId}/${id}`),
+  updateHistory: (projectId, id, body) => request('PATCH', `/history/${projectId}/${id}`, { body }),
+  deleteHistory: (projectId, id) => request('DELETE', `/history/${projectId}/${id}`),
+
+  hub: () => request('GET', '/admin/hub'),
+  hubTest: () => request('POST', '/admin/hub/test', { body: {} }),
+  hubBackfill: (offset) => request('POST', '/admin/hub/backfill', { body: { offset } }),
 };
