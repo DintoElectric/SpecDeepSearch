@@ -143,6 +143,47 @@ export async function adminView(el, ctx) {
       msg);
   }
 
+  // ---- Chats copied to the Tech Hub ----
+  const chatsBody = h('div', {});
+  const chatsMsg = h('small', { class: 'muted block', style: 'margin-top:0.5rem' });
+  async function drawHubChats() {
+    let hc;
+    try {
+      hc = await api.hubChats();
+    } catch (e) {
+      fill(chatsBody, errorBox(e.message));
+      return;
+    }
+    const st = hc.status || {};
+    const send = h('button', { class: 'btn small', type: 'button', onclick: async () => {
+      try {
+        let offset = 0;
+        for (;;) {
+          const r = await api.hubChatsBackfill(offset);
+          offset = r.offset;
+          chatsMsg.textContent = r.ok
+            ? (r.total === 0 ? 'There are no chats yet.' : `Went through ${offset} of ${r.total} chats${r.skipped ? ` (${r.skipped} skipped)` : ''}${r.done ? '. Done.' : '…'}`)
+            : `Stopped at ${offset} of ${r.total}: ${r.error}`;
+          if (!r.ok || r.done) break;
+        }
+        await drawHubChats();
+      } catch (e) {
+        chatsMsg.textContent = e.message;
+      }
+    } }, 'Send existing chats');
+    fill(chatsBody,
+      h('div', { class: 'stats' },
+        hc.configured ? h('span', { class: 'badge good' }, `Sending to ${hc.host} as "${hc.source}"`) : h('span', { class: 'badge' }, 'Not configured'),
+        st.lastOkAt ? h('span', {}, `Last chat delivered ${timeAgo(st.lastOkAt)} (${st.okCount || 0} so far)`) : null,
+        st.skippedCount ? h('span', { class: 'badge warn' }, `${st.skippedCount} skipped. Last: ${st.lastSkipped}`) : null,
+        st.lastErrorAt ? h('span', { class: 'badge warn' }, `Last problem ${timeAgo(st.lastErrorAt)}: ${st.lastError}`) : null),
+      hc.configured
+        ? h('div', { class: 'row', style: 'margin-top:0.7rem' }, send)
+        : h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Set HUB_ORIGIN (the address of the Dinto Technologies Hub) and CHAT_IMPORT_KEY (the same secret the Hub has) in the Netlify environment variables, then redeploy, to copy each chat to the Hub after every answer. People then find them under Assistant in the Hub, and the Hub Assistant can search them. Only the questions and answers are sent, never files. A person is matched by username, so usernames here need to match their Hub usernames.'),
+      hc.configured ? h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Each chat goes to the Hub under the username of the person who started it, and only that person can see it there. Deleting a chat here does not delete the Hub\'s copy.') : null,
+      chatsMsg);
+  }
+
   fill(el, 
     h('div', { class: 'page-head' }, h('div', { class: 'grow' }, h('h1', {}, 'Admin'), h('p', { class: 'muted' }, 'Manage who can sign in. There is no public sign-up.')),
       h('button', { class: 'btn primary', type: 'button', onclick: addUser }, icon('plus'), 'Add user')),
@@ -159,9 +200,13 @@ export async function adminView(el, ctx) {
       h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Use after an update that changes how search works. It re-reads the stored page text; no files are re-uploaded.')),
     cleanupCard(),
     h('section', { class: 'card', style: 'margin-top:1.1rem' },
+      h('div', { class: 'card-head' }, h('h2', {}, 'Chats in the Dinto Technologies Hub')),
+      chatsBody),
+    h('section', { class: 'card', style: 'margin-top:1.1rem' },
       h('div', { class: 'card-head' }, h('h2', {}, 'Dinto Technologies Hub feed')),
       hubBody),
   );
   drawUsers();
   drawHub();
+  drawHubChats();
 }

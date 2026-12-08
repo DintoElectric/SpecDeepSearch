@@ -618,6 +618,149 @@ test('Hub feed: events are posted with the key, failures never break the app, ba
   }
 });
 
+test('Hub chats: each finished answer copies the chat to the Hub under its owner; trouble never breaks chat', async () => {
+  const received = [];
+  let reply = { status: 200, body: { ok: true } };
+  const hub = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    received.push({ url: req.url, method: req.method, headers: req.headers, body: JSON.parse(Buffer.concat(chunks).toString()) });
+    res.statusCode = reply.status;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify(reply.body));
+  });
+  await new Promise((r) => hub.listen(0, '127.0.0.1', r));
+  const settle = () => new Promise((r) => setTimeout(r, 50));
+  try {
+    // off until both settings exist, and the admin card says so
+    const off = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data;
+    assert.equal(off.configured, false);
+    const c0 = (await call('POST', `/api/projects/${projA.id}/chats`, { cookie: member, body: {} })).data.chat;
+    await ask(c0.id, member, 'Nothing should leave for the Hub yet.');
+    assert.equal(received.length, 0);
+    assert.equal((await call('POST', '/api/admin/hub-chats/backfill', { cookie: admin, body: {} })).status, 400);
+
+    // a plain-http address that is not this computer is not accepted
+    process.env.HUB_ORIGIN = 'http://hub.example.com';
+    process.env.CHAT_IMPORT_KEY = 'import-secret-123';
+    assert.equal((await call('GET', '/api/admin/hub-chats', { cookie: admin })).data.configured, false);
+
+    process.env.HUB_ORIGIN = `http://127.0.0.1:${hub.address().port}/`;
+    const on = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data;
+    assert.equal(on.configured, true);
+    assert.equal(on.source, 'spec-search');
+    assert.equal((await call('GET', '/api/admin/hub-chats', { cookie: member })).status, 403);
+
+    // a finished answer sends the whole chat, owner by username, with readable citations
+    const chat = (await call('POST', `/api/projects/${projA.id}/chats`, { cookie: member, body: {} })).data.chat;
+    const first = await ask(chat.id, member, 'What gauge steel for pull boxes?');
+    assert.equal(first.status, 200);
+    await settle();
+    assert.equal(received.length, 1);
+    const r1 = received[0];
+    assert.equal(r1.method, 'POST');
+    assert.equal(r1.url, '/api/chat/import');
+    assert.equal(r1.headers.authorization, 'Bearer import-secret-123');
+    assert.equal(r1.body.username, 'ana');
+    assert.equal(r1.body.source, 'spec-search');
+    assert.equal(r1.body.externalId, chat.id);
+    assert.match(r1.body.title, /^Yale OML: /);
+    assert.ok(r1.body.title.length <= 80);
+    assert.deepEqual(r1.body.messages.map((m) => m.role), ['user', 'assistant']);
+    assert.equal(r1.body.messages[0].text, 'What gauge steel for pull boxes?');
+    assert.match(r1.body.messages[1].text, /\[26 05 33 Raceway and Boxes, p\. 1\]/);
+    assert.match(r1.body.messages[1].text, /\[removed document, p\. 9\]/);
+    assert.ok(!r1.body.messages.some((m) => /\[ref:/.test(m.text)), 'raw citation markers are not sent');
+    assert.ok(r1.body.messages.every((m) => !m.at || !Number.isNaN(Date.parse(m.at))));
+    assert.ok(!JSON.stringify(r1.body).includes('%PDF'), 'file contents are never sent');
+
+    // the next answer sends the same chat again, with everything so far (the Hub replaces its copy)
+    await ask(chat.id, member, 'And the conduit supports?');
+    await settle();
+    assert.equal(received.length, 2);
+    assert.equal(received[1].body.externalId, chat.id);
+    assert.equal(received[1].body.messages.length, 4);
+
+    // an admin adding to someone else's chat does not put it under the admin's name or change its copy
+    await ask(chat.id, admin, 'Admin follow-up in Ana\'s chat.');
+    await settle();
+    assert.equal(received.length, 2);
+
+    // the Hub not knowing the person is skipped, not an error, and chat still works
+    reply = { status: 404, body: { error: 'Unknown username "ana".' } };
+    const out = await ask(chat.id, member, 'Another one while the Hub does not know me.');
+    assert.equal(out.status, 200);
+    await settle();
+    let st = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data.status;
+    assert.ok(st.skippedCount >= 1);
+    assert.match(st.lastSkipped, /ana/);
+    assert.ok(!st.failCount, 'a person the Hub does not have is not counted as a failure');
+
+    // a wrong key is a real problem and says what to fix
+    reply = { status: 401, body: { error: 'Unauthorized' } };
+    assert.equal((await ask(chat.id, member, 'And with a bad key.')).status, 200);
+    await settle();
+    st = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data.status;
+    assert.ok(st.failCount >= 1);
+    assert.match(st.lastError, /CHAT_IMPORT_KEY/);
+
+    // a Hub that is down never breaks answering
+    hub.close();
+    const down = await ask(chat.id, member, 'And with the Hub switched off.');
+    assert.equal(down.status, 200);
+    await settle();
+    st = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data.status;
+    assert.match(st.lastError, /reach|time/i);
+  } finally {
+    delete process.env.HUB_ORIGIN;
+    delete process.env.CHAT_IMPORT_KEY;
+    delete process.env.HUB_CHAT_SOURCE;
+    hub.close();
+  }
+});
+
+test('Hub chats: "Send existing chats" goes through every chat in slices and skips people the Hub lacks', async () => {
+  const received = [];
+  const hub = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    received.push(body);
+    res.setHeader('content-type', 'application/json');
+    if (body.username === 'boss') { res.statusCode = 404; return res.end(JSON.stringify({ error: 'Unknown username "boss".' })); }
+    res.end('{"ok":true}');
+  });
+  await new Promise((r) => hub.listen(0, '127.0.0.1', r));
+  process.env.HUB_ORIGIN = `http://127.0.0.1:${hub.address().port}`;
+  process.env.CHAT_IMPORT_KEY = 'import-secret-123';
+  process.env.HUB_CHAT_SOURCE = 'Spec-Search-2'; // lower-cased for the Hub
+  try {
+    const adminChat = (await call('POST', `/api/projects/${projA.id}/chats`, { cookie: admin, body: {} })).data.chat;
+    await ask(adminChat.id, admin, 'Admin question for the backfill.');
+    received.length = 0;
+    const bf = (await call('POST', '/api/admin/hub-chats/backfill', { cookie: admin, body: {} })).data;
+    assert.equal(bf.ok, true);
+    assert.equal(bf.done, true);
+    assert.ok(bf.total >= 3);
+    assert.equal(bf.offset, bf.total);
+    assert.equal(bf.sent + bf.skipped, bf.total);
+    assert.ok(bf.skipped >= 1, 'the admin has no Hub account here, so that chat is skipped');
+    assert.ok(received.some((r) => r.username === 'ana') && received.some((r) => r.username === 'boss'));
+    assert.ok(received.every((r) => r.source === 'spec-search-2'));
+    assert.ok(received.every((r) => r.messages.length >= 1));
+    // continuing from the end does nothing more
+    const again = (await call('POST', '/api/admin/hub-chats/backfill', { cookie: admin, body: { offset: bf.total } })).data;
+    assert.equal(again.done, true);
+    assert.equal(again.sent, 0);
+    assert.equal((await call('POST', '/api/admin/hub-chats/backfill', { cookie: member, body: {} })).status, 403);
+  } finally {
+    delete process.env.HUB_ORIGIN;
+    delete process.env.CHAT_IMPORT_KEY;
+    delete process.env.HUB_CHAT_SOURCE;
+    hub.close();
+  }
+});
+
 test('history outlives its project; clean up the scenario projects', async () => {
   const before = (await call('GET', '/api/history?q=camera', { cookie: admin })).data.entries.length;
   assert.ok(before >= 2);

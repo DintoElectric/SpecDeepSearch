@@ -12,6 +12,7 @@ A private web app for searching construction specifications with Claude, the sam
 - **Submittal pre-review.** Upload a submittal and Claude checks it against the ticked specs before it goes to the GC/CM, flags where the project spec and the owner standard disagree, and says whether it is ready, needs fixes, or should be held.
 - **RFI review.** Describe an issue or paste a draft RFI. Claude checks whether the specs already answer it, then drafts or tightens the RFI.
 - **History that teaches the next job.** Every question, review and RFI is logged company-wide. When you record how an RFI or submittal turned out, later chats on other jobs find it and warn you ("on OML the owner standard governed; the RFI confirmed it"). Optional feed to the Dinto Technologies Hub.
+- **Chats in the Hub.** Optionally, each chat is copied to the Dinto Technologies Hub after every answer, so it appears under the person's Assistant there and the Hub Assistant can find it later.
 - **Company archive.** Every spec uploaded to any project joins one archive. Each chat can search its own project first and then everything else (a switch in the chat header turns this on or off).
 - **Cited answers.** Claude runs several searches per question, reads the pages it needs, and cites file and page. Click a citation to see the page text, or open the original PDF at that page.
 - **Scanned PDFs work.** Pages with no text layer are read by Claude vision (OCR) while the file uploads.
@@ -58,6 +59,9 @@ git push
 | `HUB_FEED_URL` | no | Where to send the activity feed (Dinto Technologies Hub). Must be `https://`. The feed is off unless this and `HUB_API_KEY` are both set. |
 | `HUB_API_KEY` | no | Key for the Hub, sent as `Authorization: Bearer <key>` and `x-api-key`. |
 | `HUB_APP_NAME` | no | Name this app reports to the Hub. Default `spec-deep-search`. |
+| `HUB_ORIGIN` | no | The Hub's address, like `https://your-hub.netlify.app`. Chats are copied to the Hub only when this and `CHAT_IMPORT_KEY` are both set. Must be `https://` (or `http://localhost` while developing). |
+| `CHAT_IMPORT_KEY` | no | The same secret the Hub has as `CHAT_IMPORT_KEY`. |
+| `HUB_CHAT_SOURCE` | no | The short name the Hub shows for these chats ("Chat from spec-search"). Default `spec-search`. Lowercase letters, numbers and dashes. |
 
 ### First sign-in
 
@@ -158,6 +162,23 @@ On **Project setup**, **Scan for conflicts** compares the ticked Other specs wit
 - On a later job, chats, reviews and RFIs search History automatically. When a similar case exists they add a **Precedent** note with what happened, and when the project spec and another spec disagree they open with a **Heads-up: conflict**. Claude treats history as an earlier case to check, never as a requirement of the current job.
 - **Privacy.** History is company-wide on purpose: any signed-in user can read it, **including questions asked in private projects**, and it stays after a project is deleted. Remove an entry from the History page (its author, the project owner or an admin can).
 - Search over History is keyword-based, like the specs. It finds "camera resolution" when the earlier entry says the same words.
+
+### Chats in the Dinto Technologies Hub (optional)
+
+Each chat can be copied to the Hub, where it shows up under **Assistant** as a read-only "Chat from spec-search" in that person's own list. The Hub Assistant can search it when they ask about it later ("what did we find about pull box gauge on Yale?"). To connect:
+
+1. Make a secret: any random string of 16 or more characters.
+2. In the **Hub's** Netlify site, add the environment variable `CHAT_IMPORT_KEY` = the secret, then redeploy the Hub.
+3. In **this app's** Netlify site, add `HUB_ORIGIN` = the Hub's address (for example `https://your-hub.netlify.app`) and `CHAT_IMPORT_KEY` = the same secret, then redeploy.
+4. Here: Admin > *Chats in the Dinto Technologies Hub* shows whether it is connected. **Send existing chats** copies the chats that were started before this was switched on (safe to run again; the Hub keeps one copy of each chat).
+
+From then on a chat is copied after every finished answer. A failure never affects the app and is shown on that Admin card.
+
+**Who it belongs to.** People are matched by **username**, so a person's username here has to be the same as their Hub username. A chat goes to the person who started it and only that person sees it in the Hub. If the Hub has no such person (or the account is view-only there), that chat is skipped and counted on the Admin card. Someone else adding to a chat in a shared project does not change the Hub's copy.
+
+**What is sent:** the title (project name and chat title) and the questions and answers, with citations written as "[file name, p. 3]". The last 200 messages of a chat are kept. **Never** the files themselves. Submittal reviews, RFI checks and conflict scans are chats too, so they are copied the same way, to their owner only.
+
+**What is not.** It is one way. Deleting a chat here does not delete the Hub's copy; the person can delete it there under Assistant.
 
 ### Dinto Technologies Hub feed (optional)
 
@@ -278,5 +299,6 @@ netlify/lib/standards-check.mjs the website update check (also run by netlify/fu
 netlify/lib/agent.mjs     the search loop and the chat / review / RFI / scan prompts
 netlify/lib/history.mjs   company history log and its search
 netlify/lib/feed.mjs      optional feed to the Dinto Technologies Hub
+netlify/lib/hub-chats.mjs optional copy of each chat to the Hub's Assistant
 test/                     node:test suites
 ```

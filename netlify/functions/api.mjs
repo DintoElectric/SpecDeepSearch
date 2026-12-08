@@ -16,6 +16,7 @@ import {
 import { dateField, docBrief, registerLibraryRoutes } from '../lib/library-routes.mjs';
 import { advanceTurn, MODES } from '../lib/agent.mjs';
 import { emit, feedConfigured, flushFeed, getFeedStatus, makeEvent, sendBatch } from '../lib/feed.mjs';
+import { flushHubChats, getHubChatStatus, hubChatConfig, hubChatsConfigured, queueChat, sendChat } from '../lib/hub-chats.mjs';
 import {
   deleteEntry, entryForClient, everyEntry, getEntry, HISTORY_TYPES, listEntries, OUTCOME_STATUSES, searchHistory, updateEntry,
 } from '../lib/history.mjs';
@@ -655,7 +656,7 @@ route('DELETE', '/api/chats/:id', async ({ user, params }) => {
 
 // One round of the agent loop. Send {text} to ask a question; send {} to continue.
 route('POST', '/api/chats/:id/turn', async ({ req, user, params }) => {
-  const { chat } = await requireChat(user, params.id);
+  const { chat, project } = await requireChat(user, params.id);
   const b = await readJson(req, 40_000);
   const text = typeof b.text === 'string' ? b.text.trim() : '';
   if (text.length > MAX_USER_MESSAGE) throw new HttpError(400, 'That question is too long.');
@@ -663,6 +664,9 @@ route('POST', '/api/chats/:id/turn', async ({ req, user, params }) => {
   if (CHAT_MODELS[b.model]) chat.model = b.model;
   if (!text && !chat.pending) throw new HttpError(400, 'Type a question first.');
   const result = await advanceTurn(chat, { text });
+  // A finished answer sends the chat to the Tech Hub, if that is switched on. A chat goes under the person who started
+  // it, so when someone else adds to it in a shared project, the Hub's copy is left alone until its owner next uses it.
+  if (result.done && chat.userId === user.id) queueChat(chat, user, project);
   return { ...result, chat: { id: chat.id, title: chat.title } };
 });
 
@@ -751,6 +755,37 @@ route('POST', '/api/admin/hub/backfill', async ({ req, user }) => {
   return { ok: true, total: all.length, offset, sent, done: offset >= all.length };
 }, { admin: true });
 
+// ---- Chats copied to the Tech Hub (admin) -------------------------------------------------------
+route('GET', '/api/admin/hub-chats', async () => {
+  const cfg = hubChatConfig();
+  return { configured: !!cfg, host: cfg?.host || '', source: cfg?.source || '', status: await getHubChatStatus() };
+}, { admin: true });
+
+// Sends every chat that already exists, in slices, so chats from before this was switched on reach the Hub too.
+route('POST', '/api/admin/hub-chats/backfill', async ({ req }) => {
+  if (!hubChatsConfigured()) throw new HttpError(400, 'Sending chats to the Hub is not configured. Set HUB_ORIGIN and CHAT_IMPORT_KEY first.');
+  const b = await readJson(req, 10_000);
+  const projects = await listProjects();
+  const metas = [];
+  for (const p of projects) for (const c of await listChats(p.id)) metas.push({ id: c.id, createdAt: c.createdAt || 0, project: p });
+  metas.sort((a, c) => a.createdAt - c.createdAt || a.id.localeCompare(c.id));
+  let offset = Math.max(0, Number(b.offset) || 0);
+  const started = Date.now();
+  let sent = 0;
+  let skipped = 0;
+  while (offset < metas.length && Date.now() - started < 30_000) {
+    const m = metas[offset];
+    const chat = await getChat(m.id);
+    const owner = chat ? await getUser(chat.userId) : null;
+    if (!chat || !owner) { skipped += 1; offset += 1; continue; }
+    const r = await sendChat(chat, owner, m.project, { timeoutMs: 8000 });
+    if (!r.ok && !r.skipped) return { ok: false, error: r.error, total: metas.length, offset, sent, skipped };
+    if (r.skipped) skipped += 1; else sent += 1;
+    offset += 1;
+  }
+  return { ok: true, total: metas.length, offset, sent, skipped, done: offset >= metas.length };
+}, { admin: true });
+
 // ---- entry point -----------------------------------------------------------------------
 export default async (req) => {
   try {
@@ -783,5 +818,6 @@ export default async (req) => {
     return json({ error: 'Something went wrong on the server.' }, 500);
   } finally {
     await flushFeed(); // let any Hub feed events finish before the function stops (never throws)
+    await flushHubChats(); // and any chat being copied to the Hub
   }
 };
