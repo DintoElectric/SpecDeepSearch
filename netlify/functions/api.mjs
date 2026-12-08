@@ -16,7 +16,7 @@ import {
 import { dateField, docBrief, registerLibraryRoutes } from '../lib/library-routes.mjs';
 import { advanceTurn, MODES } from '../lib/agent.mjs';
 import { emit, feedConfigured, flushFeed, getFeedStatus, makeEvent, sendBatch } from '../lib/feed.mjs';
-import { flushHubChats, getHubChatStatus, hubChatConfig, hubChatsConfigured, queueChat, sendChat } from '../lib/hub-chats.mjs';
+import { flushHubChats, getHubChatMap, getHubChatStatus, hubChatConfig, hubChatsConfigured, queueChat, sendChat, setHubChatName } from '../lib/hub-chats.mjs';
 import {
   deleteEntry, entryForClient, everyEntry, getEntry, HISTORY_TYPES, listEntries, OUTCOME_STATUSES, searchHistory, updateEntry,
 } from '../lib/history.mjs';
@@ -758,7 +758,18 @@ route('POST', '/api/admin/hub/backfill', async ({ req, user }) => {
 // ---- Chats copied to the Tech Hub (admin) -------------------------------------------------------
 route('GET', '/api/admin/hub-chats', async () => {
   const cfg = hubChatConfig();
-  return { configured: !!cfg, host: cfg?.host || '', source: cfg?.source || '', status: await getHubChatStatus() };
+  return { configured: !!cfg, host: cfg?.host || '', source: cfg?.source || '', status: await getHubChatStatus(), map: await getHubChatMap() };
+}, { admin: true });
+
+// Say which Hub username belongs to a person here, for people whose usernames differ. An empty name clears it.
+route('PUT', '/api/admin/hub-chats/map', async ({ req }) => {
+  const b = await readJson(req, 10_000);
+  const username = normalizeUsername(b.username);
+  if (!username || !(await getUserByName(username))) throw new HttpError(404, 'There is no one here with that username.');
+  const hubUsername = String(b.hubUsername || '').trim();
+  if (hubUsername && !/^[A-Za-z0-9._-]{2,40}$/.test(hubUsername)) throw new HttpError(400, 'Hub usernames are 2 to 40 letters, numbers, dots, dashes or underscores.');
+  await setHubChatName(username, hubUsername);
+  return { ok: true, map: await getHubChatMap() };
 }, { admin: true });
 
 // Sends every chat that already exists, in slices, so chats from before this was switched on reach the Hub too.
@@ -773,17 +784,18 @@ route('POST', '/api/admin/hub-chats/backfill', async ({ req }) => {
   const started = Date.now();
   let sent = 0;
   let skipped = 0;
+  const skippedNames = new Set();
   while (offset < metas.length && Date.now() - started < 30_000) {
     const m = metas[offset];
     const chat = await getChat(m.id);
     const owner = chat ? await getUser(chat.userId) : null;
     if (!chat || !owner) { skipped += 1; offset += 1; continue; }
     const r = await sendChat(chat, owner, m.project, { timeoutMs: 8000 });
-    if (!r.ok && !r.skipped) return { ok: false, error: r.error, total: metas.length, offset, sent, skipped };
-    if (r.skipped) skipped += 1; else sent += 1;
+    if (!r.ok && !r.skipped) return { ok: false, error: r.error, total: metas.length, offset, sent, skipped, skippedNames: [...skippedNames] };
+    if (r.skipped) { skipped += 1; skippedNames.add(r.username); } else sent += 1;
     offset += 1;
   }
-  return { ok: true, total: metas.length, offset, sent, skipped, done: offset >= metas.length };
+  return { ok: true, total: metas.length, offset, sent, skipped, skippedNames: [...skippedNames], done: offset >= metas.length };
 }, { admin: true });
 
 // ---- entry point -----------------------------------------------------------------------

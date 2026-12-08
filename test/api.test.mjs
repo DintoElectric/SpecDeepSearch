@@ -693,7 +693,8 @@ test('Hub chats: each finished answer copies the chat to the Hub under its owner
     await settle();
     let st = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data.status;
     assert.ok(st.skippedCount >= 1);
-    assert.match(st.lastSkipped, /ana/);
+    assert.match(st.lastSkipped, /no account named "ana"/);
+    assert.match(st.skippedUsers.ana.reason, /ana/);
     assert.ok(!st.failCount, 'a person the Hub does not have is not counted as a failure');
 
     // a wrong key is a real problem and says what to fix
@@ -715,6 +716,69 @@ test('Hub chats: each finished answer copies the chat to the Hub under its owner
     delete process.env.HUB_ORIGIN;
     delete process.env.CHAT_IMPORT_KEY;
     delete process.env.HUB_CHAT_SOURCE;
+    hub.close();
+  }
+});
+
+test('Hub chats: a person whose Hub username differs can be matched by hand, and the skipped list clears once they are delivered', async () => {
+  const received = [];
+  const known = new Set(['ana.s']);
+  const hub = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    received.push(body);
+    res.setHeader('content-type', 'application/json');
+    // this Hub only knows Ana as "ana.s" (until the end of the test, when it learns "ana" too)
+    if (!known.has(body.username)) { res.statusCode = 404; return res.end(JSON.stringify({ error: 'Unknown username' })); }
+    res.end('{"ok":true}');
+  });
+  await new Promise((r) => hub.listen(0, '127.0.0.1', r));
+  process.env.HUB_ORIGIN = `http://127.0.0.1:${hub.address().port}`;
+  process.env.CHAT_IMPORT_KEY = 'import-secret-123';
+  const settle = () => new Promise((r) => setTimeout(r, 50));
+  try {
+    const chat = (await call('POST', `/api/projects/${projA.id}/chats`, { cookie: member, body: {} })).data.chat;
+    await ask(chat.id, member, 'Question before the name is set.');
+    await settle();
+    let st = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data;
+    assert.equal(received.at(-1).username, 'ana');
+    assert.match(st.status.skippedUsers.ana.reason, /no account named "ana"/);
+    assert.deepEqual(st.map, {});
+
+    // only an admin can set it, only for a real person, only with a sensible name
+    assert.equal((await call('PUT', '/api/admin/hub-chats/map', { cookie: member, body: { username: 'ana', hubUsername: 'x' } })).status, 403);
+    assert.equal((await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'nobody-here', hubUsername: 'ana.s' } })).status, 404);
+    assert.equal((await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'ana', hubUsername: 'has spaces' } })).status, 400);
+
+    // set by hand (the name is saved in the form the person is stored in here, whatever capitals were typed)
+    const set = await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'ANA', hubUsername: 'ana.s' } });
+    assert.equal(set.status, 200);
+    assert.deepEqual(set.data.map, { ana: 'ana.s' });
+    st = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data;
+    assert.ok(!st.status.skippedUsers?.ana, 'what was said about her before no longer applies');
+
+    await ask(chat.id, member, 'Question after the name is set.');
+    await settle();
+    assert.equal(received.at(-1).username, 'ana.s');
+    // clearing the name goes back to her own username
+    assert.deepEqual((await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'ana', hubUsername: '' } })).data.map, {});
+    await ask(chat.id, member, 'Question after the name is cleared.');
+    await settle();
+    assert.equal(received.at(-1).username, 'ana');
+    st = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data;
+    assert.match(st.status.skippedUsers.ana.reason, /no account named "ana"/);
+
+    // once the Hub does know her, the next delivery takes her off the skipped list by itself
+    known.add('ana');
+    await ask(chat.id, member, 'Question once the Hub knows her.');
+    await settle();
+    assert.equal(received.at(-1).username, 'ana');
+    st = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data;
+    assert.ok(!st.status.skippedUsers?.ana, 'delivered, so no longer listed as skipped');
+  } finally {
+    delete process.env.HUB_ORIGIN;
+    delete process.env.CHAT_IMPORT_KEY;
     hub.close();
   }
 });
@@ -745,6 +809,7 @@ test('Hub chats: "Send existing chats" goes through every chat in slices and ski
     assert.equal(bf.offset, bf.total);
     assert.equal(bf.sent + bf.skipped, bf.total);
     assert.ok(bf.skipped >= 1, 'the admin has no Hub account here, so that chat is skipped');
+    assert.ok(bf.skippedNames.includes('boss'), 'the skipped people are named');
     assert.ok(received.some((r) => r.username === 'ana') && received.some((r) => r.username === 'boss'));
     assert.ok(received.every((r) => r.source === 'spec-search-2'));
     assert.ok(received.every((r) => r.messages.length >= 1));

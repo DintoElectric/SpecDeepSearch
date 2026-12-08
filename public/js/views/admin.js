@@ -146,6 +146,7 @@ export async function adminView(el, ctx) {
   // ---- Chats copied to the Tech Hub ----
   const chatsBody = h('div', {});
   const chatsMsg = h('small', { class: 'muted block', style: 'margin-top:0.5rem' });
+  const rowMsg = h('small', { class: 'muted block', style: 'margin-top:0.4rem' }); // kept across redraws so a result stays on screen
   async function drawHubChats() {
     let hc;
     try {
@@ -162,7 +163,7 @@ export async function adminView(el, ctx) {
           const r = await api.hubChatsBackfill(offset);
           offset = r.offset;
           chatsMsg.textContent = r.ok
-            ? (r.total === 0 ? 'There are no chats yet.' : `Went through ${offset} of ${r.total} chats${r.skipped ? ` (${r.skipped} skipped)` : ''}${r.done ? '. Done.' : '…'}`)
+            ? (r.total === 0 ? 'There are no chats yet.' : `Went through ${offset} of ${r.total} chats${r.skipped ? ` (${r.skipped} skipped${r.skippedNames?.length ? `: ${r.skippedNames.join(', ')}` : ''})` : ''}${r.done ? '. Done.' : '…'}`)
             : `Stopped at ${offset} of ${r.total}: ${r.error}`;
           if (!r.ok || r.done) break;
         }
@@ -171,15 +172,43 @@ export async function adminView(el, ctx) {
         chatsMsg.textContent = e.message;
       }
     } }, 'Send existing chats');
+    // People the Hub did not take chats for, and anyone with a Hub username set by hand: one row each.
+    const skippedUsers = st.skippedUsers || {};
+    const map = hc.map || {};
+    const names = [...new Set([...Object.keys(skippedUsers), ...Object.keys(map)])].sort();
+    const people = names.length
+      ? h('div', { style: 'margin-top:0.8rem' },
+        h('strong', {}, 'People whose chats the Hub did not take'),
+        h('small', { class: 'muted block', style: 'margin:0.2rem 0 0.5rem' }, 'The Hub finds a person by username. A name before an @ also matches, so "jdinto" and "jdinto@company.com" are the same person. If someone\'s Hub username is different, type it here and save, then click Send existing chats. If they have no Hub account yet, add one in the Hub under Admin > Users.'),
+        ...names.map((name) => {
+          const input = h('input', { type: 'text', value: map[name] || '', placeholder: 'Their username in the Hub', 'aria-label': `Hub username for ${name}`, style: 'max-width:16rem' });
+          const why = skippedUsers[name]?.reason;
+          return h('div', { class: 'row', style: 'align-items:center;gap:0.6rem;margin-bottom:0.35rem;flex-wrap:wrap' },
+            h('span', { style: 'min-width:8rem' }, h('strong', {}, name)),
+            input,
+            h('button', { class: 'btn small', type: 'button', onclick: async () => {
+              try {
+                await api.hubChatsName(name, input.value.trim());
+                rowMsg.textContent = input.value.trim() ? `Saved. ${name} is ${input.value.trim()} in the Hub. Click Send existing chats to send their chats.` : `${name} goes back to the same username as here.`;
+                await drawHubChats();
+              } catch (e) {
+                rowMsg.textContent = e.message;
+              }
+            } }, 'Save'),
+            why ? h('small', { class: 'muted' }, why) : null);
+        }),
+        rowMsg)
+      : null;
     fill(chatsBody,
       h('div', { class: 'stats' },
         hc.configured ? h('span', { class: 'badge good' }, `Sending to ${hc.host} as "${hc.source}"`) : h('span', { class: 'badge' }, 'Not configured'),
         st.lastOkAt ? h('span', {}, `Last chat delivered ${timeAgo(st.lastOkAt)} (${st.okCount || 0} so far)`) : null,
-        st.skippedCount ? h('span', { class: 'badge warn' }, `${st.skippedCount} skipped. Last: ${st.lastSkipped}`) : null,
+        Object.keys(skippedUsers).length ? h('span', { class: 'badge warn' }, `${Object.keys(skippedUsers).length} ${Object.keys(skippedUsers).length === 1 ? 'person' : 'people'} skipped`) : null,
         st.lastErrorAt ? h('span', { class: 'badge warn' }, `Last problem ${timeAgo(st.lastErrorAt)}: ${st.lastError}`) : null),
+      people,
       hc.configured
         ? h('div', { class: 'row', style: 'margin-top:0.7rem' }, send)
-        : h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Set HUB_ORIGIN (the address of the Dinto Technologies Hub) and CHAT_IMPORT_KEY (the same secret the Hub has) in the Netlify environment variables, then redeploy, to copy each chat to the Hub after every answer. People then find them under Assistant in the Hub, and the Hub Assistant can search them. Only the questions and answers are sent, never files. A person is matched by username, so usernames here need to match their Hub usernames.'),
+        : h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Set HUB_ORIGIN (the address of the Dinto Technologies Hub) and CHAT_IMPORT_KEY (the same secret the Hub has) in the Netlify environment variables, then redeploy, to copy each chat to the Hub after every answer. People then find them under Assistant in the Hub, and the Hub Assistant can search them. Only the questions and answers are sent, never files. A person is matched by username (a name before an @ also matches), so "jdinto" here finds "jdinto@company.com" in the Hub.'),
       hc.configured ? h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Each chat goes to the Hub under the username of the person who started it, and only that person can see it there. Deleting a chat here does not delete the Hub\'s copy.') : null,
       chatsMsg);
   }

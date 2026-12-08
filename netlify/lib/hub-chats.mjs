@@ -6,8 +6,9 @@
 //   CHAT_IMPORT_KEY    the same long secret that is set as CHAT_IMPORT_KEY on the Hub
 //   HUB_CHAT_SOURCE    optional short name the Hub shows for these chats. Default "spec-search".
 //
-// The person is matched by username, so a person's Spec Deep Search username has to be the same as their Hub username.
-// Chats of someone the Hub does not know are skipped (and counted on the Admin page). The Hub keeps one copy of each
+// The person is matched by username: by default a person's Spec Deep Search username has to be the same as their Hub
+// username. When they differ, the Admin page lets you say which Hub username belongs to a person (see getHubChatMap).
+// Chats of someone the Hub does not know are skipped (and listed by name on the Admin page). The Hub keeps one copy of each
 // chat: sending it again after the next answer replaces the earlier copy. Deleting a chat here does not delete the
 // Hub's copy.
 //
@@ -20,6 +21,7 @@ import { openStore } from './store.mjs';
 
 const statusStore = () => openStore('sds-history');
 const STATUS_KEY = 'hubchat/status';
+const MAP_KEY = 'hubchat/map';
 const MAX_MESSAGES = 200;   // the Hub accepts up to 200 messages per chat
 const MAX_TEXT = 8000;      // and up to 8000 characters in each
 const REF = /\[ref:([0-9a-f]{8}):(\d+)\]/g;
@@ -45,13 +47,38 @@ export function hubChatConfig() {
 export const hubChatsConfigured = () => !!hubChatConfig();
 export const getHubChatStatus = async () => (await statusStore().getJSON(STATUS_KEY)) || {};
 
+/** { "<username here>": "<username in the Hub>" } for people whose usernames differ between the two apps. */
+export async function getHubChatMap() {
+  const m = await statusStore().getJSON(MAP_KEY);
+  return m && typeof m === 'object' ? m : {};
+}
+export async function setHubChatName(username, hubUsername) {
+  await statusStore().update(MAP_KEY, (cur) => {
+    const m = cur && typeof cur === 'object' ? { ...cur } : {};
+    if (hubUsername) m[username] = hubUsername; else delete m[username];
+    return m;
+  });
+  // what was said about this person before no longer applies
+  await statusStore().update(STATUS_KEY, (cur) => {
+    const s = cur || {};
+    if (s.skippedUsers) { s.skippedUsers = { ...s.skippedUsers }; delete s.skippedUsers[username]; }
+    return s;
+  });
+}
+
 async function record(patch) {
   try {
     await statusStore().update(STATUS_KEY, (cur) => {
       const s = cur || {};
-      if (patch.ok) { s.lastOkAt = Date.now(); s.okCount = (s.okCount || 0) + 1; }
-      else if (patch.skipped) { s.skippedCount = (s.skippedCount || 0) + 1; s.lastSkippedAt = Date.now(); s.lastSkipped = patch.error; }
-      else { s.lastErrorAt = Date.now(); s.lastError = String(patch.error || 'Unknown error').slice(0, 300); s.failCount = (s.failCount || 0) + 1; }
+      if (patch.ok) {
+        s.lastOkAt = Date.now(); s.okCount = (s.okCount || 0) + 1;
+        if (s.skippedUsers && patch.username && s.skippedUsers[patch.username]) { s.skippedUsers = { ...s.skippedUsers }; delete s.skippedUsers[patch.username]; }
+      } else if (patch.skipped) {
+        s.skippedCount = (s.skippedCount || 0) + 1; s.lastSkippedAt = Date.now(); s.lastSkipped = patch.error;
+        // who, and why, so the Admin page can name them (newest 30)
+        const users = { ...(s.skippedUsers || {}), [patch.username]: { hubName: patch.hubName, reason: patch.error, at: Date.now() } };
+        s.skippedUsers = Object.fromEntries(Object.entries(users).sort((a, b) => b[1].at - a[1].at).slice(0, 30));
+      } else { s.lastErrorAt = Date.now(); s.lastError = String(patch.error || 'Unknown error').slice(0, 300); s.failCount = (s.failCount || 0) + 1; }
       return s;
     });
   } catch {
@@ -63,7 +90,7 @@ async function record(patch) {
  * The body the Hub's chat import takes, or null when the chat has nothing to send yet.
  * `user` is the person the chat belongs to ({ username }), `project` is { name }.
  */
-export async function chatPayload(chat, user, project, source) {
+export async function chatPayload(chat, user, project, source, hubUsername = user?.username) {
   const turns = (chat.messages || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string' && m.text.trim());
   if (!turns.length || !user?.username) return null;
   const names = new Map();
@@ -80,7 +107,7 @@ export async function chatPayload(chat, user, project, source) {
   });
   const base = String(chat.title || 'Chat').replace(/\s+/g, ' ').trim();
   const title = `${project?.name ? `${project.name}: ` : ''}${base}`.slice(0, 80);
-  return { username: user.username, source, externalId: chat.id, title, messages };
+  return { username: hubUsername, source, externalId: chat.id, title, messages };
 }
 
 /** POST one chat and wait for the answer. Never throws. Returns { ok } or { ok:false, skipped?, error }. */
@@ -88,7 +115,8 @@ export async function sendChat(chat, user, project, { timeoutMs = 4000 } = {}) {
   const cfg = hubChatConfig();
   if (!cfg) return { ok: false, notConfigured: true, error: 'Sending chats to the Hub is not configured.' };
   try {
-    const body = await chatPayload(chat, user, project, cfg.source);
+    const hubName = (await getHubChatMap())[user.username] || user.username;
+    const body = await chatPayload(chat, user, project, cfg.source, hubName);
     if (!body) return { ok: true, empty: true };
     const res = await fetch(cfg.url, {
       method: 'POST',
@@ -96,15 +124,15 @@ export async function sendChat(chat, user, project, { timeoutMs = 4000 } = {}) {
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (res.ok) { await record({ ok: true }); return { ok: true }; }
+    if (res.ok) { await record({ ok: true, username: user.username }); return { ok: true }; }
     let said = '';
     try { said = (await res.json())?.error || ''; } catch { /* no JSON */ }
     // The Hub does not have this person, or they are a view-only account there: nothing is wrong with the chat, so it is skipped.
     // (Any other 404 is a wrong HUB_ORIGIN, which is a real problem, so it falls through to the error below.)
     if ((res.status === 404 && /unknown username/i.test(said)) || (res.status === 403 && /viewer/i.test(said))) {
-      const error = `${user.username}: ${said || `the Hub answered ${res.status}`}`;
-      await record({ skipped: true, error });
-      return { ok: false, skipped: true, error };
+      const error = res.status === 403 ? `The Hub account "${hubName}" is a view-only account` : `The Hub has no account named "${hubName}"`;
+      await record({ skipped: true, error, username: user.username, hubName });
+      return { ok: false, skipped: true, error, username: user.username };
     }
     const error = res.status === 401 ? 'The Hub refused the key. CHAT_IMPORT_KEY has to match on both sites.' : `Hub answered ${res.status}${said ? `: ${said}` : ''}`;
     await record({ error });

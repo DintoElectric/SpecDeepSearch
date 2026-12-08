@@ -174,7 +174,9 @@ Each chat can be copied to the Hub, where it shows up under **Assistant** as a r
 
 From then on a chat is copied after every finished answer. A failure never affects the app and is shown on that Admin card.
 
-**Who it belongs to.** People are matched by **username**, so a person's username here has to be the same as their Hub username. A chat goes to the person who started it and only that person sees it in the Hub. If the Hub has no such person (or the account is view-only there), that chat is skipped and counted on the Admin card. Someone else adding to a chat in a shared project does not change the Hub's copy.
+**Who it belongs to.** People are matched by **username**. The Hub tries the exact username first, then the one account whose name before an `@` is the same, so `jdinto` here finds `jdinto@company.com` in the Hub and the other way round. If two Hub accounts would match, nothing is guessed. A chat goes to the person who started it and only that person sees it in the Hub. If the Hub has no such person (or the account is view-only there), that chat is skipped and the Admin card lists the person by name; type their Hub username next to their name and **Save** if it is different, or add them in the Hub, then click **Send existing chats**. Someone else adding to a chat in a shared project does not change the Hub's copy.
+
+This needs the Hub's `chat-import.js` from the same update (the part about matching before the `@`).
 
 **What is sent:** the title (project name and chat title) and the questions and answers, with citations written as "[file name, p. 3]". The last 200 messages of a chat are kept. **Never** the files themselves. Submittal reviews, RFI checks and conflict scans are chats too, so they are copied the same way, to their owner only.
 
