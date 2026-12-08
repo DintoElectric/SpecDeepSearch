@@ -25,6 +25,21 @@ export function feedConfig() {
   }
 }
 export const feedConfigured = () => !!feedConfig();
+
+/** Why the feed is off, in plain words for the Admin page ('' when it is on). Never includes the key. */
+export function feedProblem() {
+  const url = String(process.env.HUB_FEED_URL || '').trim();
+  const key = String(process.env.HUB_API_KEY || '').trim();
+  const shown = (v) => `"${v.length > 14 ? `${v.slice(0, 14)}…` : v}"`;
+  if (!url && !key) return 'The app does not see HUB_FEED_URL or HUB_API_KEY. Either they are not set on this Netlify site, or the site has not been deployed again since they were added.';
+  if (!url) return 'The app does not see HUB_FEED_URL (it is missing or empty). If it is set in Netlify, the site needs a new deploy.';
+  if (!key) return 'The app does not see HUB_API_KEY (it is missing or empty). If it is set in Netlify, the site needs a new deploy.';
+  if (/^["'`]|["'`]$/.test(url)) return `HUB_FEED_URL has quotation marks around it (it starts ${shown(url)}). Remove the quotes in Netlify: the value should start with https:// directly.`;
+  let u;
+  try { u = new URL(url); } catch { return `HUB_FEED_URL is not a complete web address (it starts ${shown(url)}). It has to look like https://your-hub.netlify.app/api/feed.`; }
+  if (u.protocol !== 'https:' && !(u.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(u.hostname))) return `HUB_FEED_URL has to start with https:// (it starts ${shown(url)}).`;
+  return '';
+}
 export const getFeedStatus = async () => (await statusStore().getJSON('feed/status')) || {};
 
 /** Build one event envelope. `data` is the payload (a history entry or document metadata). */

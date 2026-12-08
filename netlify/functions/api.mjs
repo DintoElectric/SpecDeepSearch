@@ -15,7 +15,7 @@ import {
 } from '../lib/library.mjs';
 import { dateField, docBrief, registerLibraryRoutes } from '../lib/library-routes.mjs';
 import { advanceTurn, MODES } from '../lib/agent.mjs';
-import { emit, feedConfigured, flushFeed, getFeedStatus, makeEvent, sendBatch } from '../lib/feed.mjs';
+import { emit, feedConfigured, feedProblem, flushFeed, getFeedStatus, makeEvent, sendBatch } from '../lib/feed.mjs';
 import { flushHubChats, getHubChatMap, getHubChatStatus, hubChatConfig, hubChatsConfigured, queueChat, sendChat, setHubChatName } from '../lib/hub-chats.mjs';
 import {
   deleteEntry, entryForClient, everyEntry, getEntry, HISTORY_TYPES, listEntries, OUTCOME_STATUSES, searchHistory, updateEntry,
@@ -724,7 +724,7 @@ route('GET', '/api/admin/hub', async () => {
   const configured = feedConfigured();
   let host = '';
   try { host = configured ? new URL(process.env.HUB_FEED_URL).host : ''; } catch {}
-  return { configured, host, status: await getFeedStatus() };
+  return { configured, host, problem: configured ? '' : feedProblem(), status: await getFeedStatus() };
 }, { admin: true });
 
 route('POST', '/api/admin/hub/test', async ({ user }) => {
@@ -767,7 +767,8 @@ route('PUT', '/api/admin/hub-chats/map', async ({ req }) => {
   const username = normalizeUsername(b.username);
   if (!username || !(await getUserByName(username))) throw new HttpError(404, 'There is no one here with that username.');
   const hubUsername = String(b.hubUsername || '').trim();
-  if (hubUsername && !/^[A-Za-z0-9._-]{2,40}$/.test(hubUsername)) throw new HttpError(400, 'Hub usernames are 2 to 40 letters, numbers, dots, dashes or underscores.');
+  // A Hub username can be a short name or an email address, so letters, numbers and . _ - @ + are all fine.
+  if (hubUsername && !/^[A-Za-z0-9._@+-]{2,100}$/.test(hubUsername)) throw new HttpError(400, 'A Hub username is letters and numbers, with dots, dashes, underscores, + or @ (no spaces).');
   await setHubChatName(username, hubUsername);
   return { ok: true, map: await getHubChatMap() };
 }, { admin: true });

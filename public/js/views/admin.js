@@ -139,7 +139,9 @@ export async function adminView(el, ctx) {
         st.lastErrorAt ? h('span', { class: 'badge warn' }, `Last problem ${timeAgo(st.lastErrorAt)}: ${st.lastError}`) : null),
       hub.configured
         ? h('div', { class: 'row', style: 'margin-top:0.7rem' }, test, backfill)
-        : h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Set HUB_FEED_URL (the Hub address plus /api/feed) and HUB_API_KEY (the same key the Hub has) in the Netlify environment variables, then redeploy, to send questions, reviews, RFIs, recorded outcomes, spec details and Library activity to the Dinto Technologies Hub. File contents are never sent, and submittals and contract documents are not announced at all.'),
+        : h('div', {},
+          hub.problem ? h('div', { class: 'badge warn', style: 'margin-top:0.6rem;white-space:normal;height:auto;padding:0.4rem 0.6rem' }, hub.problem) : null,
+          h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Set HUB_FEED_URL (the Hub address plus /api/feed) and HUB_API_KEY (the same key the Hub has) in the Netlify environment variables, then redeploy, to send questions, reviews, RFIs, recorded outcomes, spec details and Library activity to the Dinto Technologies Hub. File contents are never sent, and submittals and contract documents are not announced at all.')),
       msg);
   }
 
@@ -179,7 +181,7 @@ export async function adminView(el, ctx) {
     const people = names.length
       ? h('div', { style: 'margin-top:0.8rem' },
         h('strong', {}, 'People whose chats the Hub did not take'),
-        h('small', { class: 'muted block', style: 'margin:0.2rem 0 0.5rem' }, 'The Hub finds a person by username. A name before an @ also matches, so "jdinto" and "jdinto@company.com" are the same person. If someone\'s Hub username is different, type it here and save, then click Send existing chats. If they have no Hub account yet, add one in the Hub under Admin > Users.'),
+        h('small', { class: 'muted block', style: 'margin:0.2rem 0 0.5rem' }, 'The Hub finds a person by username. A name before an @ also matches, so "jdinto" and "jdinto@company.com" are the same person. If someone\'s Hub username is different (a short name or an email address, exactly as it is in the Hub), type it here and save, then click Send existing chats. If they have no Hub account yet, add one in the Hub under Admin > Users.'),
         ...names.map((name) => {
           const input = h('input', { type: 'text', value: map[name] || '', placeholder: 'Their username in the Hub', 'aria-label': `Hub username for ${name}`, style: 'max-width:16rem' });
           const why = skippedUsers[name]?.reason;

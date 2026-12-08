@@ -750,6 +750,11 @@ test('Hub chats: a person whose Hub username differs can be matched by hand, and
     assert.equal((await call('PUT', '/api/admin/hub-chats/map', { cookie: member, body: { username: 'ana', hubUsername: 'x' } })).status, 403);
     assert.equal((await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'nobody-here', hubUsername: 'ana.s' } })).status, 404);
     assert.equal((await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'ana', hubUsername: 'has spaces' } })).status, 400);
+    assert.equal((await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'ana', hubUsername: 'x'.repeat(101) } })).status, 400);
+    // a Hub username can be an email address
+    const em = await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'ana', hubUsername: 'Ana.S+hub@dinto.example' } });
+    assert.equal(em.status, 200);
+    assert.deepEqual(em.data.map, { ana: 'Ana.S+hub@dinto.example' });
 
     // set by hand (the name is saved in the form the person is stored in here, whatever capitals were typed)
     const set = await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'ANA', hubUsername: 'ana.s' } });
@@ -780,6 +785,42 @@ test('Hub chats: a person whose Hub username differs can be matched by hand, and
     delete process.env.HUB_ORIGIN;
     delete process.env.CHAT_IMPORT_KEY;
     hub.close();
+  }
+});
+
+test('Hub feed: the Admin page says exactly why it is not configured', async () => {
+  const why = async () => (await call('GET', '/api/admin/hub', { cookie: admin })).data;
+  const keep = { u: process.env.HUB_FEED_URL, k: process.env.HUB_API_KEY };
+  try {
+    delete process.env.HUB_FEED_URL; delete process.env.HUB_API_KEY;
+    let r = await why();
+    assert.equal(r.configured, false);
+    assert.match(r.problem, /HUB_FEED_URL or HUB_API_KEY/);
+
+    process.env.HUB_API_KEY = 'a-long-enough-hub-key-123';
+    assert.match((await why()).problem, /does not see HUB_FEED_URL/);
+
+    delete process.env.HUB_API_KEY; process.env.HUB_FEED_URL = 'https://hub.example.com/api/feed';
+    assert.match((await why()).problem, /does not see HUB_API_KEY/);
+
+    process.env.HUB_API_KEY = 'a-long-enough-hub-key-123';
+    process.env.HUB_FEED_URL = '"https://hub.example.com/api/feed"';
+    assert.match((await why()).problem, /quotation marks/);
+
+    process.env.HUB_FEED_URL = 'hub.example.com/api/feed';
+    assert.match((await why()).problem, /not a complete web address/);
+
+    process.env.HUB_FEED_URL = 'http://hub.example.com/api/feed';
+    assert.match((await why()).problem, /has to start with https/);
+
+    process.env.HUB_FEED_URL = 'https://hub.example.com/api/feed';
+    r = await why();
+    assert.equal(r.configured, true);
+    assert.equal(r.problem, '');
+    assert.ok(!JSON.stringify(r).includes('a-long-enough-hub-key-123'), 'the key is never shown');
+  } finally {
+    if (keep.u === undefined) delete process.env.HUB_FEED_URL; else process.env.HUB_FEED_URL = keep.u;
+    if (keep.k === undefined) delete process.env.HUB_API_KEY; else process.env.HUB_API_KEY = keep.k;
   }
 });
 
