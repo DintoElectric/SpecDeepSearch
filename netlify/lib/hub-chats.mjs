@@ -16,7 +16,7 @@
 // "[file name, p. 3]" so they still make sense on the Hub.
 //
 // Sending never blocks or breaks chat: a failure is recorded for the Admin page and then ignored.
-import { getDoc } from './data.mjs';
+import { getChat, getDoc, getUser, listChats, listProjects } from './data.mjs';
 import { openStore } from './store.mjs';
 
 const statusStore = () => openStore('sds-history');
@@ -39,7 +39,8 @@ export function hubChatConfig() {
     const source = String(process.env.HUB_CHAT_SOURCE || 'spec-search').trim().toLowerCase();
     // The Hub only takes a short lowercase name, and "hub" itself is reserved.
     const okSource = /^[a-z0-9][a-z0-9-]{1,29}$/.test(source) && source !== 'hub' ? source : 'spec-search';
-    return { url: `${u.origin}${u.pathname.replace(/\/+$/, '')}/api/chat/import`, host: u.host, key, source: okSource };
+    const base = `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+    return { base, url: `${base}/api/chat/import`, host: u.host, key, source: okSource };
   } catch {
     return null;
   }
@@ -66,12 +67,13 @@ export async function setHubChatName(username, hubUsername) {
   });
 }
 
-async function record(patch) {
+export async function record(patch) {
   try {
     await statusStore().update(STATUS_KEY, (cur) => {
       const s = cur || {};
       if (patch.ok) {
-        s.lastOkAt = Date.now(); s.okCount = (s.okCount || 0) + 1;
+        s.lastOkAt = Date.now();
+        if (patch.doc) s.docOkCount = (s.docOkCount || 0) + 1; else s.okCount = (s.okCount || 0) + 1;
         if (s.skippedUsers && patch.username && s.skippedUsers[patch.username]) { s.skippedUsers = { ...s.skippedUsers }; delete s.skippedUsers[patch.username]; }
       } else if (patch.skipped) {
         s.skippedCount = (s.skippedCount || 0) + 1; s.lastSkippedAt = Date.now(); s.lastSkipped = patch.error;
@@ -110,6 +112,38 @@ export async function chatPayload(chat, user, project, source, hubUsername = use
   return { username: hubUsername, source, externalId: chat.id, title, messages };
 }
 
+/**
+ * One call to the Hub, with the answer sorted into what it means. Never throws.
+ *   { ok: true }
+ *   { ok: false, skipped: true, error }   the Hub has no such person (or they are view-only there): nothing is wrong with what was sent
+ *   { ok: false, refused: true, error }   the Hub will not take this one (too large, or the person is at their limit)
+ *   { ok: false, error }                  a real problem: wrong key, Hub down, wrong address
+ */
+export async function callHub(cfg, apiPath, body, { method = 'POST', timeoutMs = 4000, hubName = '' } = {}) {
+  try {
+    const res = await fetch(`${cfg.base}${apiPath}`, {
+      method,
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}`, 'user-agent': 'spec-deep-search' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.ok) return { ok: true };
+    let said = '';
+    try { said = (await res.json())?.error || ''; } catch { /* no JSON */ }
+    // (Any other 404 is a wrong HUB_ORIGIN, which is a real problem, so it falls through to the error below.)
+    if ((res.status === 404 && /unknown username/i.test(said)) || (res.status === 403 && /viewer/i.test(said))) {
+      return { ok: false, skipped: true, error: res.status === 403 ? `The Hub account "${hubName}" is a view-only account` : `The Hub has no account named "${hubName}"` };
+    }
+    if (res.status === 413) return { ok: false, refused: true, error: said || 'The Hub would not take it (too large)' };
+    return { ok: false, status: res.status, error: res.status === 401 ? 'The Hub refused the key. CHAT_IMPORT_KEY has to match on both sites.' : `Hub answered ${res.status}${said ? `: ${said}` : ''}` };
+  } catch (e) {
+    return { ok: false, error: e.name === 'TimeoutError' ? 'The Hub did not answer in time.' : `Could not reach the Hub: ${e.message}` };
+  }
+}
+
+const sentKey = (id) => `hubchat/sent/${id}`;
+const SKIP_RETRY_MS = 6 * 3_600_000;
+
 /** POST one chat and wait for the answer. Never throws. Returns { ok } or { ok:false, skipped?, error }. */
 export async function sendChat(chat, user, project, { timeoutMs = 4000 } = {}) {
   const cfg = hubChatConfig();
@@ -118,30 +152,64 @@ export async function sendChat(chat, user, project, { timeoutMs = 4000 } = {}) {
     const hubName = (await getHubChatMap())[user.username] || user.username;
     const body = await chatPayload(chat, user, project, cfg.source, hubName);
     if (!body) return { ok: true, empty: true };
-    const res = await fetch(cfg.url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}`, 'user-agent': 'spec-deep-search' },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (res.ok) { await record({ ok: true, username: user.username }); return { ok: true }; }
-    let said = '';
-    try { said = (await res.json())?.error || ''; } catch { /* no JSON */ }
-    // The Hub does not have this person, or they are a view-only account there: nothing is wrong with the chat, so it is skipped.
-    // (Any other 404 is a wrong HUB_ORIGIN, which is a real problem, so it falls through to the error below.)
-    if ((res.status === 404 && /unknown username/i.test(said)) || (res.status === 403 && /viewer/i.test(said))) {
-      const error = res.status === 403 ? `The Hub account "${hubName}" is a view-only account` : `The Hub has no account named "${hubName}"`;
-      await record({ skipped: true, error, username: user.username, hubName });
-      return { ok: false, skipped: true, error, username: user.username };
+    const r = await callHub(cfg, '/api/chat/import', body, { timeoutMs, hubName });
+    if (r.ok) {
+      await record({ ok: true, username: user.username });
+      await statusStore().setJSON(sentKey(chat.id), { at: chat.updatedAt || 0, hubName, status: 'sent', when: Date.now() }).catch(() => {});
+      return { ok: true };
     }
-    const error = res.status === 401 ? 'The Hub refused the key. CHAT_IMPORT_KEY has to match on both sites.' : `Hub answered ${res.status}${said ? `: ${said}` : ''}`;
-    await record({ error });
-    return { ok: false, status: res.status, error };
+    if (r.skipped) {
+      await record({ skipped: true, error: r.error, username: user.username, hubName });
+      await statusStore().setJSON(sentKey(chat.id), { at: chat.updatedAt || 0, hubName, status: 'skipped', when: Date.now() }).catch(() => {});
+      return { ok: false, skipped: true, error: r.error, username: user.username };
+    }
+    await record({ error: r.error });
+    return { ok: false, status: r.status, error: r.error };
   } catch (e) {
-    const error = e.name === 'TimeoutError' ? 'The Hub did not answer in time.' : `Could not reach the Hub: ${e.message}`;
+    const error = `Could not send the chat: ${e.message}`;
     await record({ error });
     return { ok: false, error };
   }
+}
+
+/**
+ * Chats that have not reached the Hub, or changed since they did (a failed send, an answer that was cut off when the
+ * function stopped). Called by the hourly job and by the Admin page. `budgetMs` bounds how long one call runs.
+ */
+export async function syncChats({ budgetMs = 8000 } = {}) {
+  const cfg = hubChatConfig();
+  if (!cfg) return { sent: 0, skipped: 0, left: 0 };
+  const started = Date.now();
+  const map = await getHubChatMap();
+  const users = new Map();
+  const todo = [];
+  for (const project of await listProjects()) {
+    for (const meta of await listChats(project.id)) {
+      if (!meta.messageCount) continue;
+      if (!users.has(meta.userId)) users.set(meta.userId, await getUser(meta.userId));
+      const owner = users.get(meta.userId);
+      if (!owner) continue;
+      const hubName = map[owner.username] || owner.username;
+      const st = await statusStore().getJSON(sentKey(meta.id));
+      const fresh = st && st.hubName === hubName && st.at >= (meta.updatedAt || 0);
+      const waiting = st?.status === 'skipped' && st.hubName === hubName && Date.now() - (st.when || 0) < SKIP_RETRY_MS;
+      if (fresh || waiting) continue;
+      todo.push({ meta, owner, project });
+    }
+  }
+  let sent = 0;
+  let skipped = 0;
+  let left = todo.length;
+  for (const t of todo) {
+    if (Date.now() - started > budgetMs) break;
+    const chat = await getChat(t.meta.id);
+    if (!chat) { left -= 1; continue; }
+    const r = await sendChat(chat, t.owner, t.project, { timeoutMs: 8000 });
+    if (!r.ok && !r.skipped) break; // the Hub is down or the key is wrong: stop and try again next time
+    left -= 1;
+    if (r.skipped) skipped += 1; else sent += 1;
+  }
+  return { sent, skipped, left };
 }
 
 /** Fire and forget; call flushHubChats() before the function returns so the request can finish. */

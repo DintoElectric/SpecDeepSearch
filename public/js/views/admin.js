@@ -158,6 +158,26 @@ export async function adminView(el, ctx) {
       return;
     }
     const st = hc.status || {};
+    let docs = null;
+    if (hc.configured) { try { docs = await api.hubDocs(); } catch { docs = null; } }
+    const sendDocs = h('button', { class: 'btn small', type: 'button', onclick: async () => {
+      try {
+        let totalSent = 0;
+        for (;;) {
+          const r = await api.hubDocsSync();
+          totalSent += r.sent || 0;
+          const bits = [`${totalSent} sent`];
+          if (r.skipped) bits.push(`${r.skipped} skipped`);
+          if (r.refused) bits.push(`${r.refused} not taken`);
+          if (r.removed) bits.push(`${r.removed} removed`);
+          chatsMsg.textContent = r.error ? `Stopped: ${r.error} (${bits.join(', ')})` : `Documents: ${bits.join(', ')}${r.left ? `, ${r.left} to go…` : '. Done.'}`;
+          if (r.error || !r.left) break;
+        }
+        await drawHubChats();
+      } catch (e) {
+        chatsMsg.textContent = e.message;
+      }
+    } }, 'Send existing documents');
     const send = h('button', { class: 'btn small', type: 'button', onclick: async () => {
       try {
         let offset = 0;
@@ -180,8 +200,8 @@ export async function adminView(el, ctx) {
     const names = [...new Set([...Object.keys(skippedUsers), ...Object.keys(map)])].sort();
     const people = names.length
       ? h('div', { style: 'margin-top:0.8rem' },
-        h('strong', {}, 'People whose chats the Hub did not take'),
-        h('small', { class: 'muted block', style: 'margin:0.2rem 0 0.5rem' }, 'The Hub finds a person by username. A name before an @ also matches, so "jdinto" and "jdinto@company.com" are the same person. If someone\'s Hub username is different (a short name or an email address, exactly as it is in the Hub), type it here and save, then click Send existing chats. If they have no Hub account yet, add one in the Hub under Admin > Users.'),
+        h('strong', {}, Object.keys(skippedUsers).length ? 'People the Hub did not take chats or documents for' : 'People with a Hub username set here'),
+        h('small', { class: 'muted block', style: 'margin:0.2rem 0 0.5rem' }, 'The Hub finds a person by username. A name before an @ also matches, so "jdinto" and "jdinto@company.com" are the same person. If someone\'s Hub username is different (a short name or an email address, exactly as it is in the Hub), type it here and save, then click Send existing chats and Send existing documents. If they have no Hub account yet, add one in the Hub under Admin > Users.'),
         ...names.map((name) => {
           const input = h('input', { type: 'text', value: map[name] || '', placeholder: 'Their username in the Hub', 'aria-label': `Hub username for ${name}`, style: 'max-width:16rem' });
           const why = skippedUsers[name]?.reason;
@@ -191,7 +211,7 @@ export async function adminView(el, ctx) {
             h('button', { class: 'btn small', type: 'button', onclick: async () => {
               try {
                 await api.hubChatsName(name, input.value.trim());
-                rowMsg.textContent = input.value.trim() ? `Saved. ${name} is ${input.value.trim()} in the Hub. Click Send existing chats to send their chats.` : `${name} goes back to the same username as here.`;
+                rowMsg.textContent = input.value.trim() ? `Saved. ${name} is ${input.value.trim()} in the Hub. Click Send existing chats and Send existing documents to send theirs.` : `${name} goes back to the same username as here.`;
                 await drawHubChats();
               } catch (e) {
                 rowMsg.textContent = e.message;
@@ -204,14 +224,15 @@ export async function adminView(el, ctx) {
     fill(chatsBody,
       h('div', { class: 'stats' },
         hc.configured ? h('span', { class: 'badge good' }, `Sending to ${hc.host} as "${hc.source}"`) : h('span', { class: 'badge' }, 'Not configured'),
-        st.lastOkAt ? h('span', {}, `Last chat delivered ${timeAgo(st.lastOkAt)} (${st.okCount || 0} so far)`) : null,
+        st.lastOkAt ? h('span', {}, `Last delivered ${timeAgo(st.lastOkAt)} (${st.okCount || 0} chats, ${st.docOkCount || 0} documents so far)`) : null,
+        docs && docs.total ? h('span', {}, `Documents in the Hub: ${docs.sent} of ${docs.total}${docs.waiting ? `, ${docs.waiting} waiting` : ''}${docs.skipped ? `, ${docs.skipped} skipped` : ''}${docs.refused ? `, ${docs.refused} not taken` : ''}`) : null,
         Object.keys(skippedUsers).length ? h('span', { class: 'badge warn' }, `${Object.keys(skippedUsers).length} ${Object.keys(skippedUsers).length === 1 ? 'person' : 'people'} skipped`) : null,
         st.lastErrorAt ? h('span', { class: 'badge warn' }, `Last problem ${timeAgo(st.lastErrorAt)}: ${st.lastError}`) : null),
       people,
       hc.configured
-        ? h('div', { class: 'row', style: 'margin-top:0.7rem' }, send)
-        : h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Set HUB_ORIGIN (the address of the Dinto Technologies Hub) and CHAT_IMPORT_KEY (the same secret the Hub has) in the Netlify environment variables, then redeploy, to copy each chat to the Hub after every answer. People then find them under Assistant in the Hub, and the Hub Assistant can search them. Only the questions and answers are sent, never files. A person is matched by username (a name before an @ also matches), so "jdinto" here finds "jdinto@company.com" in the Hub.'),
-      hc.configured ? h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Each chat goes to the Hub under the username of the person who started it, and only that person can see it there. Deleting a chat here does not delete the Hub\'s copy.') : null,
+        ? h('div', { class: 'row', style: 'margin-top:0.7rem;gap:0.6rem;flex-wrap:wrap' }, send, sendDocs)
+        : h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Set HUB_ORIGIN (the address of the Dinto Technologies Hub) and CHAT_IMPORT_KEY (the same secret the Hub has) in the Netlify environment variables, then redeploy, to copy each chat to the Hub after every answer and each uploaded document to the uploader\'s private memory there. People then find their chats under Assistant in the Hub, and the Hub Assistant looks in their chats and documents when they ask about them. Only text is sent, never files. A person is matched by username (a name before an @ also matches), so "jdinto" here finds "jdinto@company.com" in the Hub.'),
+      hc.configured ? h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Each finished answer, and every document someone uploads (project and other specs, submittals, contract documents and Library standards), goes to the Hub under the username of the person who asked or uploaded it. Only that person can reach it there, and the Hub Assistant looks in it only when they ask about it. Only text is sent, never the files. A document that is deleted here is removed from the Hub too. A chat deleted here stays in the Hub until the person deletes it under Assistant. Anything that could not be sent is tried again every hour.') : null,
       chatsMsg);
   }
 
@@ -231,7 +252,7 @@ export async function adminView(el, ctx) {
       h('small', { class: 'muted block', style: 'margin-top:0.5rem' }, 'Use after an update that changes how search works. It re-reads the stored page text; no files are re-uploaded.')),
     cleanupCard(),
     h('section', { class: 'card', style: 'margin-top:1.1rem' },
-      h('div', { class: 'card-head' }, h('h2', {}, 'Chats in the Dinto Technologies Hub')),
+      h('div', { class: 'card-head' }, h('h2', {}, 'Chats and documents in the Dinto Technologies Hub')),
       chatsBody),
     h('section', { class: 'card', style: 'margin-top:1.1rem' },
       h('div', { class: 'card-head' }, h('h2', {}, 'Dinto Technologies Hub feed')),

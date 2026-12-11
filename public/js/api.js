@@ -107,4 +107,6 @@ export const api = {
   hubChats: () => request('GET', '/admin/hub-chats'),
   hubChatsBackfill: (offset) => request('POST', '/admin/hub-chats/backfill', { body: { offset } }),
   hubChatsName: (username, hubUsername) => request('PUT', '/admin/hub-chats/map', { body: { username, hubUsername } }),
+  hubDocs: () => request('GET', '/admin/hub-docs'),
+  hubDocsSync: () => request('POST', '/admin/hub-docs/sync', { body: {} }),
 };

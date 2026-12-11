@@ -109,7 +109,12 @@ export async function listDocs({ projectId = null, readyOnly = false, kind = nul
   return all.sort((a, b) => String(a.title).localeCompare(String(b.title), undefined, { numeric: true }));
 }
 
+// Something that has to hear about a document being deleted (the copy kept in the Tech Hub). Set by hub-docs.mjs.
+let docDeleteHook = null;
+export const setDocDeleteHook = (fn) => { docDeleteHook = fn; };
+
 export async function deleteDoc(doc) {
+  try { await docDeleteHook?.(doc); } catch { /* never stops a document being deleted */ }
   await docs().delete(`d/${doc.id}`);
   await index().delete(`c/${doc.id}`);
   for (const k of await index().keys(`tmp/${doc.id}/`)) await index().delete(k);

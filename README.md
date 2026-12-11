@@ -12,7 +12,7 @@ A private web app for searching construction specifications with Claude, the sam
 - **Submittal pre-review.** Upload a submittal and Claude checks it against the ticked specs before it goes to the GC/CM, flags where the project spec and the owner standard disagree, and says whether it is ready, needs fixes, or should be held.
 - **RFI review.** Describe an issue or paste a draft RFI. Claude checks whether the specs already answer it, then drafts or tightens the RFI.
 - **History that teaches the next job.** Every question, review and RFI is logged company-wide. When you record how an RFI or submittal turned out, later chats on other jobs find it and warn you ("on OML the owner standard governed; the RFI confirmed it"). Optional feed to the Dinto Technologies Hub.
-- **Chats in the Hub.** Optionally, each chat is copied to the Dinto Technologies Hub after every answer, so it appears under the person's Assistant there and the Hub Assistant can find it later.
+- **Chats and documents in the Hub.** Optionally, each chat is copied to the Dinto Technologies Hub after every answer, and the text of every document a person uploads (specs, submittals, contract documents, Library standards) is kept in that person's private memory there. The Hub Assistant looks in it only when they ask about a chat or a document.
 - **Company archive.** Every spec uploaded to any project joins one archive. Each chat can search its own project first and then everything else (a switch in the chat header turns this on or off).
 - **Cited answers.** Claude runs several searches per question, reads the pages it needs, and cites file and page. Click a citation to see the page text, or open the original PDF at that page.
 - **Scanned PDFs work.** Pages with no text layer are read by Claude vision (OCR) while the file uploads.
@@ -59,9 +59,9 @@ git push
 | `HUB_FEED_URL` | no | Where to send the activity feed (Dinto Technologies Hub). Must be `https://`. The feed is off unless this and `HUB_API_KEY` are both set. |
 | `HUB_API_KEY` | no | Key for the Hub, sent as `Authorization: Bearer <key>` and `x-api-key`. |
 | `HUB_APP_NAME` | no | Name this app reports to the Hub. Default `spec-deep-search`. |
-| `HUB_ORIGIN` | no | The Hub's address, like `https://your-hub.netlify.app`. Chats are copied to the Hub only when this and `CHAT_IMPORT_KEY` are both set. Must be `https://` (or `http://localhost` while developing). |
+| `HUB_ORIGIN` | no | The Hub's address, like `https://your-hub.netlify.app`. Chats and documents are copied to the Hub only when this and `CHAT_IMPORT_KEY` are both set. Must be `https://` (or `http://localhost` while developing). |
 | `CHAT_IMPORT_KEY` | no | The same secret the Hub has as `CHAT_IMPORT_KEY`. |
-| `HUB_CHAT_SOURCE` | no | The short name the Hub shows for these chats ("Chat from spec-search"). Default `spec-search`. Lowercase letters, numbers and dashes. |
+| `HUB_CHAT_SOURCE` | no | The short name the Hub shows for these chats and documents ("Chat from spec-search"). Default `spec-search`. Lowercase letters, numbers and dashes. |
 
 ### First sign-in
 
@@ -119,7 +119,7 @@ Example from OML: Yale updated its standard in the middle of a job and the GC sa
 
 On **Project setup**, upload the contract (and anything else that binds the job) to **Contract documents**. They are **always read** by this project's chats, RFI reviews, submittal reviews and conflict scans, so there is no tick box. Questions such as "what does the contract require for tools?" search them first. Example from OML: the contract called for dual-handle pistol-grip band saws; a search of the contract documents finds that line, so the question is answered before anyone fights the GC.
 
-Contract documents and submittals are private to their project: they are **never added to the company archive** and only people who can open the project can read them. The History log can still record a question and answer from a project, as before.
+Contract documents and submittals are private to their project: they are **never added to the company archive** and only people who can open the project can read them. The History log can still record a question and answer from a project, as before. If the Hub link is switched on (see *Chats and documents in the Dinto Technologies Hub*), the text of the documents a person uploads is also kept in that person's own private memory in the Hub, and nowhere else there.
 
 ### Checking whether a standard has been updated
 
@@ -163,28 +163,30 @@ On **Project setup**, **Scan for conflicts** compares the ticked Other specs wit
 - **Privacy.** History is company-wide on purpose: any signed-in user can read it, **including questions asked in private projects**, and it stays after a project is deleted. Remove an entry from the History page (its author, the project owner or an admin can).
 - Search over History is keyword-based, like the specs. It finds "camera resolution" when the earlier entry says the same words.
 
-### Chats in the Dinto Technologies Hub (optional)
+### Chats and documents in the Dinto Technologies Hub (optional)
 
-Each chat can be copied to the Hub, where it shows up under **Assistant** as a read-only "Chat from spec-search" in that person's own list. The Hub Assistant can search it when they ask about it later ("what did we find about pull box gauge on Yale?"). To connect:
+Each chat can be copied to the Hub, where it shows up under **Assistant** as a read-only "Chat from spec-search" in that person's own list. The text of every document a person uploads is kept in that person's memory in the Hub too. The Hub Assistant looks in either one only when they ask about it later ("what did we find about pull box gauge on Yale?", "what does the contract say about liquidated damages?"). To connect:
 
 1. Make a secret: any random string of 16 or more characters.
-2. In the **Hub's** Netlify site, add the environment variable `CHAT_IMPORT_KEY` = the secret, then redeploy the Hub.
+2. In the **Hub's** Netlify site, add the environment variable `CHAT_IMPORT_KEY` = the secret, then redeploy the Hub (with the Hub files from the same update).
 3. In **this app's** Netlify site, add `HUB_ORIGIN` = the Hub's address (for example `https://your-hub.netlify.app`) and `CHAT_IMPORT_KEY` = the same secret, then redeploy.
-4. Here: Admin > *Chats in the Dinto Technologies Hub* shows whether it is connected. **Send existing chats** copies the chats that were started before this was switched on (safe to run again; the Hub keeps one copy of each chat).
+4. Here: Admin > *Chats and documents in the Dinto Technologies Hub* shows whether it is connected. **Send existing chats** and **Send existing documents** copy what was here before this was switched on (safe to run again; the Hub keeps one copy of each).
 
-From then on a chat is copied after every finished answer. A failure never affects the app and is shown on that Admin card.
+From then on a chat is copied after every finished answer and a document is copied as soon as it has been read (the upload finishes first; the copy follows). A failure never affects the app and is shown on that Admin card. Once an hour a scheduled function (`netlify/functions/hub-sync.mjs`) sends anything that was missed, for example while the Hub was down, and tries again the people who were skipped.
 
-**Who it belongs to.** People are matched by **username**. The Hub tries the exact username first, then the one account whose name before an `@` is the same, so `jdinto` here finds `jdinto@company.com` in the Hub and the other way round. If two Hub accounts would match, nothing is guessed. A chat goes to the person who started it and only that person sees it in the Hub. If the Hub has no such person (or the account is view-only there), that chat is skipped and the Admin card lists the person by name; type their Hub username (a short name or an email address, exactly as it is in the Hub) next to their name and **Save** if it is different, or add them in the Hub, then click **Send existing chats**. Someone else adding to a chat in a shared project does not change the Hub's copy.
+**Who it belongs to.** People are matched by **username**. The Hub tries the exact username first, then the one account whose name before an `@` is the same, so `jdinto` here finds `jdinto@company.com` in the Hub and the other way round. If two Hub accounts would match, nothing is guessed. A chat or document goes to the person who started or uploaded it and only that person can reach it in the Hub. If the Hub has no such person (or the account is view-only there), it is skipped and the Admin card lists the person by name; type their Hub username (a short name or an email address, exactly as it is in the Hub) next to their name and **Save** if it is different, or add them in the Hub, then click **Send existing chats** and **Send existing documents**. Someone else adding to a chat in a shared project does not change the Hub's copy.
 
-This needs the Hub's `chat-import.js` from the same update (the part about matching before the `@`).
+**What is sent:**
+- *Chats:* the title (project name and chat title) and the questions and answers, with citations written as "[file name, p. 3]". The last 200 messages of a chat are kept. Submittal reviews, RFI checks and conflict scans are chats too, so they are copied the same way, to their owner only.
+- *Documents:* the extracted text of each page, with the file name, the kind (project spec, other spec, submittal, contract), the project and the upload date. This includes submittals, contract documents and Library standards, because the person asked for everything they upload to be remembered. Text only: **never** the files themselves. A document the Hub's limits do not allow (more than 5,000 pages or 12 million characters) is listed as "not taken" and is not retried until it changes.
 
-**What is sent:** the title (project name and chat title) and the questions and answers, with citations written as "[file name, p. 3]". The last 200 messages of a chat are kept. **Never** the files themselves. Submittal reviews, RFI checks and conflict scans are chats too, so they are copied the same way, to their owner only.
+**What is removed.** Deleting a document here removes it from the Hub's memory too (if the Hub cannot be reached at that moment, the removal is kept and tried again every hour). Deleting a chat here does not delete the Hub's copy; the person can delete it there under Assistant.
 
-**What is not.** It is one way. Deleting a chat here does not delete the Hub's copy; the person can delete it there under Assistant.
+**What the Hub does with it.** Documents are stored in the Hub under the person's name and are not shown on any screen there. The Hub Assistant has two tools for them (search and list) and is told to use them only when the person asks about a document. When it does, the matching pages go to the AI model as part of that one answer, like the pages the Spec Deep Search app itself sends.
 
 ### Dinto Technologies Hub feed (optional)
 
-The Hub (github.com/DintoElectric/TechHub) has a receiver at `/api/feed` and an **Activity** widget in its sidebar. To connect:
+This feed is separate from the chats and documents above and needs a receiver at `/api/feed` in the Hub. The Hub does not include one yet, so a test event will be refused there until one is added; leave it unset until then. To connect once the Hub has it:
 
 1. Make a key: any random string of 16 or more characters.
 2. In the **Hub's** Netlify site, add the environment variable `HUB_API_KEY` = the key.
@@ -302,5 +304,7 @@ netlify/lib/agent.mjs     the search loop and the chat / review / RFI / scan pro
 netlify/lib/history.mjs   company history log and its search
 netlify/lib/feed.mjs      optional feed to the Dinto Technologies Hub
 netlify/lib/hub-chats.mjs optional copy of each chat to the Hub's Assistant
+netlify/lib/hub-docs.mjs  optional copy of each uploaded document's text to the Hub (per person), and removal when deleted
+netlify/functions/hub-sync.mjs  hourly catch-up for chats and documents the Hub missed
 test/                     node:test suites
 ```

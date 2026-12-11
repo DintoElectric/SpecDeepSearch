@@ -17,6 +17,7 @@ import { dateField, docBrief, registerLibraryRoutes } from '../lib/library-route
 import { advanceTurn, MODES } from '../lib/agent.mjs';
 import { emit, feedConfigured, feedProblem, flushFeed, getFeedStatus, makeEvent, sendBatch } from '../lib/feed.mjs';
 import { flushHubChats, getHubChatMap, getHubChatStatus, hubChatConfig, hubChatsConfigured, queueChat, sendChat, setHubChatName } from '../lib/hub-chats.mjs';
+import { docStatus, flushHubDocs, queueDocument, syncDocuments } from '../lib/hub-docs.mjs';
 import {
   deleteEntry, entryForClient, everyEntry, getEntry, HISTORY_TYPES, listEntries, OUTCOME_STATUSES, searchHistory, updateEntry,
 } from '../lib/history.mjs';
@@ -422,6 +423,8 @@ route('POST', '/api/documents/:id/finalize', async ({ req, user, params }) => {
   const proj = await getProject(doc.projectId);
   // Submittals and contract documents are private to their project, so they are never announced to the Hub.
   if (!isPrivateKind(kindOf(doc))) emit([makeEvent('document.created', docMeta(doc, proj?.name || ''), { actor: user, project: proj })]);
+  // Every upload, whatever its kind, goes to the uploader's own memory in the Hub (if that is switched on).
+  queueDocument(doc);
   return { doc, replaced };
 });
 
@@ -799,6 +802,15 @@ route('POST', '/api/admin/hub-chats/backfill', async ({ req }) => {
   return { ok: true, total: metas.length, offset, sent, skipped, skippedNames: [...skippedNames], done: offset >= metas.length };
 }, { admin: true });
 
+// ---- Documents copied to the Tech Hub (admin) --------------------------------------------------
+route('GET', '/api/admin/hub-docs', async () => ({ configured: hubChatsConfigured(), ...(hubChatsConfigured() ? await docStatus() : {}) }), { admin: true });
+
+// Sends what is missing or changed, for about 8 seconds at a time. The Admin page calls it again until nothing is left.
+route('POST', '/api/admin/hub-docs/sync', async () => {
+  if (!hubChatsConfigured()) throw new HttpError(400, 'Sending to the Hub is not configured. Set HUB_ORIGIN and CHAT_IMPORT_KEY first.');
+  return { ok: true, ...(await syncDocuments({ budgetMs: 8000 })) };
+}, { admin: true });
+
 // ---- entry point -----------------------------------------------------------------------
 export default async (req) => {
   try {
@@ -832,5 +844,6 @@ export default async (req) => {
   } finally {
     await flushFeed(); // let any Hub feed events finish before the function stops (never throws)
     await flushHubChats(); // and any chat being copied to the Hub
+    await flushHubDocs(); // and any document
   }
 };

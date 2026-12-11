@@ -8,6 +8,8 @@ import path from 'node:path';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { kindOf, normalizeKind } from '../netlify/lib/data.mjs';
 import { openStore } from '../netlify/lib/store.mjs';
+import { needsSending, sliceOf } from '../netlify/lib/hub-docs.mjs';
+import { syncChats } from '../netlify/lib/hub-chats.mjs';
 
 let fake, api, dataDir, claudeCalls = [];
 
@@ -863,6 +865,266 @@ test('Hub chats: "Send existing chats" goes through every chat in slices and ski
     delete process.env.HUB_ORIGIN;
     delete process.env.CHAT_IMPORT_KEY;
     delete process.env.HUB_CHAT_SOURCE;
+    hub.close();
+  }
+});
+
+// A stand-in for the Hub that behaves like its document and chat receivers.
+async function mockHub({ known = ['ana', 'boss'] } = {}) {
+  const hub = { calls: [], docs: new Map(), status: 200, known: new Set(known) };
+  hub.server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString() || '{}');
+    hub.calls.push({ method: req.method, url: req.url, auth: req.headers.authorization, body });
+    res.setHeader('content-type', 'application/json');
+    if (hub.status !== 200) { res.statusCode = hub.status; return res.end(JSON.stringify({ error: 'Hub trouble' })); }
+    if (!hub.known.has(body.username)) { res.statusCode = 404; return res.end('{"error":"Unknown username"}'); }
+    if (req.url === '/api/memory/import') {
+      const key = `${body.username}:${body.source}:${body.externalId}`;
+      if (req.method === 'DELETE') { hub.docs.delete(key); return res.end('{"ok":true}'); }
+      const cur = body.part === 0 ? { pages: [] } : hub.docs.get(key) || { pages: [] };
+      cur.pages.push(...body.pages);
+      Object.assign(cur, { title: body.title, kind: body.kind, project: body.project, filename: body.filename, ready: body.final === true });
+      hub.docs.set(key, cur);
+    }
+    res.end('{"ok":true}');
+  });
+  await new Promise((r) => hub.server.listen(0, '127.0.0.1', r));
+  hub.origin = `http://127.0.0.1:${hub.server.address().port}`;
+  hub.close = () => hub.server.close();
+  return hub;
+}
+const hubDocCalls = (hub) => hub.calls.filter((c) => c.url === '/api/memory/import' && c.method === 'POST');
+const sdsHistory = () => openStore('sds-history');
+// Takes the documents a Hub test uploaded back out (with the Hub switched off), so later tests start from the same place.
+async function dropDocs(...docs) {
+  delete process.env.HUB_ORIGIN;
+  delete process.env.CHAT_IMPORT_KEY;
+  for (const d of docs) await call('DELETE', `/api/documents/${d.id}`, { cookie: member });
+  for (const k of await sdsHistory().keys('hubdoc-del/')) await sdsHistory().delete(k);
+}
+
+test('Hub documents: every upload goes to its uploader\'s memory, whatever its kind; nothing leaves when the Hub is off', async () => {
+  const offDoc = await upload(member, projA.id, 'Off Spec.pdf', [{ p: 1, text: 'Sent nowhere.' }]);
+  assert.equal(offDoc.status, 'ready');
+  assert.equal((await call('GET', '/api/admin/hub-docs', { cookie: admin })).data.configured, false);
+
+  const hub = await mockHub();
+  process.env.HUB_ORIGIN = hub.origin;
+  process.env.CHAT_IMPORT_KEY = 'import-secret-123';
+  try {
+    const spec = await upload(member, projA.id, '26 05 33 Hub Raceway.pdf', [{ p: 1, text: 'Pull boxes shall be 12 gauge.' }, { p: 2, text: 'Conduit supports per NEC.' }]);
+    const contract = await upload(member, projA.id, 'Hub General Conditions.pdf', [{ p: 1, text: 'Liquidated damages apply.' }], 'contract');
+    const submittal = await upload(member, projA.id, 'Hub Camera Submittal.pdf', [{ p: 1, text: 'Camera model X1, 2 MP.' }], 'submittal');
+    await new Promise((r) => setTimeout(r, 100));
+    const sent = hubDocCalls(hub);
+    assert.equal(sent.length, 3);
+    assert.ok(sent.every((c) => c.auth === 'Bearer import-secret-123' && c.body.username === 'ana' && c.body.source === 'spec-search'));
+    const by = (id) => sent.find((c) => c.body.externalId === id).body;
+    assert.equal(by(spec.id).kind, 'project');
+    assert.equal(by(spec.id).title, '26 05 33 Hub Raceway');
+    assert.equal(by(spec.id).project, 'Yale OML');
+    assert.equal(by(spec.id).part, 0);
+    assert.equal(by(spec.id).final, true);
+    assert.deepEqual(by(spec.id).pages.map((x) => x.p), [1, 2]);
+    assert.equal(by(contract.id).kind, 'contract');
+    assert.equal(by(submittal.id).kind, 'submittal');
+    assert.ok(!JSON.stringify(sent).includes('%PDF'), 'the file itself is never sent');
+    assert.equal(hub.docs.get(`ana:spec-search:${contract.id}`).ready, true);
+
+    // what reached the Hub is remembered, so the status page and the catch-up know
+    const st = (await call('GET', '/api/admin/hub-docs', { cookie: admin })).data;
+    assert.equal(st.configured, true);
+    assert.ok(st.sent >= 3);
+    assert.equal(st.waiting >= 1, true, 'the document uploaded before the Hub was switched on is still waiting');
+    assert.equal((await call('GET', '/api/admin/hub-docs', { cookie: member })).status, 403);
+    assert.equal((await call('POST', '/api/admin/hub-docs/sync', { cookie: member, body: {} })).status, 403);
+
+    // the one uploaded earlier goes with "Send existing documents", once
+    hub.calls.length = 0;
+    const sync = (await call('POST', '/api/admin/hub-docs/sync', { cookie: admin, body: {} })).data;
+    assert.equal(sync.ok, true);
+    assert.ok(sync.sent >= 1);
+    assert.equal(sync.left, 0);
+    assert.ok(hubDocCalls(hub).some((c) => c.body.externalId === offDoc.id));
+    hub.calls.length = 0;
+    assert.equal((await call('POST', '/api/admin/hub-docs/sync', { cookie: admin, body: {} })).data.sent, 0, 'nothing is sent twice');
+    assert.equal(hubDocCalls(hub).length, 0);
+
+    // deleting a document removes it from the Hub, and a Hub that is down only delays that
+    assert.equal((await call('DELETE', `/api/documents/${submittal.id}`, { cookie: member })).status, 200);
+    await new Promise((r) => setTimeout(r, 100));
+    const del = hub.calls.find((c) => c.method === 'DELETE');
+    assert.equal(del.body.username, 'ana');
+    assert.equal(del.body.externalId, submittal.id);
+    assert.ok(!hub.docs.has(`ana:spec-search:${submittal.id}`));
+
+    hub.status = 500;
+    assert.equal((await call('DELETE', `/api/documents/${contract.id}`, { cookie: member })).status, 200, 'deleting still works with the Hub down');
+    await new Promise((r) => setTimeout(r, 100));
+    assert.ok(hub.docs.has(`ana:spec-search:${contract.id}`), 'still there: the removal could not be delivered');
+    assert.equal((await sdsHistory().keys('hubdoc-del/')).length, 1);
+    hub.status = 200;
+    const later = (await call('POST', '/api/admin/hub-docs/sync', { cookie: admin, body: {} })).data;
+    assert.equal(later.removed, 1);
+    assert.ok(!hub.docs.has(`ana:spec-search:${contract.id}`));
+    assert.equal((await sdsHistory().keys('hubdoc-del/')).length, 0);
+    await dropDocs(offDoc, spec);
+  } finally {
+    delete process.env.HUB_ORIGIN;
+    delete process.env.CHAT_IMPORT_KEY;
+    hub.close();
+  }
+});
+
+test('Hub documents: a failing Hub never breaks uploading, and the catch-up sends what was missed', async () => {
+  const hub = await mockHub();
+  process.env.HUB_ORIGIN = hub.origin;
+  process.env.CHAT_IMPORT_KEY = 'import-secret-123';
+  try {
+    hub.status = 500;
+    const doc = await upload(member, projA.id, 'Catch Up Spec.pdf', [{ p: 1, text: 'Needs a second try.' }]);
+    assert.equal(doc.status, 'ready', 'the upload itself worked');
+    await new Promise((r) => setTimeout(r, 100));
+    let st = await sdsHistory().getJSON(`hubdoc/${doc.id}`);
+    assert.equal(st.status, 'failed');
+    assert.equal((await call('GET', '/api/admin/hub', { cookie: admin })).status, 200);
+    assert.match((await call('GET', '/api/admin/hub-chats', { cookie: admin })).data.status.lastError, /500/);
+
+    // the Hub is back, but a failed document waits a few minutes before the next try, so the catch-up leaves it for now...
+    hub.status = 200;
+    hub.calls.length = 0;
+    await call('POST', '/api/admin/hub-docs/sync', { cookie: admin, body: {} });
+    assert.ok(!hubDocCalls(hub).some((c) => c.body.externalId === doc.id));
+    // ...and sends it once that time has passed
+    await sdsHistory().setJSON(`hubdoc/${doc.id}`, { ...st, at: Date.now() - 10 * 60_000 });
+    await call('POST', '/api/admin/hub-docs/sync', { cookie: admin, body: {} });
+    assert.ok(hubDocCalls(hub).some((c) => c.body.externalId === doc.id));
+    st = await sdsHistory().getJSON(`hubdoc/${doc.id}`);
+    assert.equal(st.status, 'sent');
+
+    // an upload cut off part way (stuck "sending") is retried after ten minutes
+    await sdsHistory().setJSON(`hubdoc/${doc.id}`, { ...st, status: 'sending', at: Date.now() - 11 * 60_000 });
+    hub.calls.length = 0;
+    await call('POST', '/api/admin/hub-docs/sync', { cookie: admin, body: {} });
+    assert.ok(hubDocCalls(hub).some((c) => c.body.externalId === doc.id));
+    await dropDocs(doc);
+  } finally {
+    delete process.env.HUB_ORIGIN;
+    delete process.env.CHAT_IMPORT_KEY;
+    hub.close();
+  }
+});
+
+test('Hub documents: a person the Hub does not know is skipped and listed, and typing their Hub username sends their documents', async () => {
+  const hub = await mockHub({ known: ['ana.hub'] }); // the Hub has Ana as "ana.hub", not "ana"
+  process.env.HUB_ORIGIN = hub.origin;
+  process.env.CHAT_IMPORT_KEY = 'import-secret-123';
+  try {
+    const doc = await upload(member, projA.id, 'Skipped Then Sent.pdf', [{ p: 1, text: 'Ana wrote this.' }]);
+    await new Promise((r) => setTimeout(r, 100));
+    const st = (await call('GET', '/api/admin/hub-chats', { cookie: admin })).data;
+    assert.match(st.status.skippedUsers.ana.reason, /no account named "ana"/);
+    assert.equal((await sdsHistory().getJSON(`hubdoc/${doc.id}`)).status, 'skipped');
+    assert.ok((await call('GET', '/api/admin/hub-docs', { cookie: admin })).data.skipped >= 1);
+
+    await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'ana', hubUsername: 'ana.hub' } });
+    hub.calls.length = 0;
+    const sync = (await call('POST', '/api/admin/hub-docs/sync', { cookie: admin, body: {} })).data;
+    assert.ok(sync.sent >= 1);
+    assert.ok(hubDocCalls(hub).every((c) => c.body.username === 'ana.hub'));
+    assert.equal(hub.docs.get(`ana.hub:spec-search:${doc.id}`).ready, true);
+    assert.ok(!(await call('GET', '/api/admin/hub-chats', { cookie: admin })).data.status.skippedUsers?.ana);
+    await call('PUT', '/api/admin/hub-chats/map', { cookie: admin, body: { username: 'ana', hubUsername: '' } });
+    await dropDocs(doc);
+  } finally {
+    delete process.env.HUB_ORIGIN;
+    delete process.env.CHAT_IMPORT_KEY;
+    hub.close();
+  }
+});
+
+test('Hub documents: long documents go in slices, and the rules for what still has to be sent', () => {
+  const pages = Array.from({ length: 10 }, (_, i) => ({ p: i + 1, text: 'x'.repeat(400) }));
+  const slices = sliceOf(pages, 1000);
+  assert.deepEqual(slices.map((s) => s.length), [2, 2, 2, 2, 2]);
+  assert.deepEqual(slices.flat().map((x) => x.p), pages.map((x) => x.p));
+  assert.equal(sliceOf([{ p: 1, text: '   ' }]).length, 0, 'blank pages are not sent');
+  assert.equal(sliceOf([{ p: 1, text: 'y'.repeat(5000) }], 1000).length, 1, 'one page is never split');
+
+  const doc = { indexedAt: 111 };
+  const now = 10_000_000;
+  assert.equal(needsSending(doc, null, 'ana', now), true);
+  assert.equal(needsSending(doc, { stamp: 111, hubName: 'ana', status: 'sent', at: now }, 'ana', now), false);
+  assert.equal(needsSending(doc, { stamp: 222, hubName: 'ana', status: 'sent', at: now }, 'ana', now), true, 'the document changed');
+  assert.equal(needsSending(doc, { stamp: 111, hubName: 'ana', status: 'sent', at: now }, 'ana.s', now), true, 'a different Hub username');
+  assert.equal(needsSending(doc, { stamp: 111, hubName: 'ana', status: 'sending', at: now - 60_000 }, 'ana', now), false);
+  assert.equal(needsSending(doc, { stamp: 111, hubName: 'ana', status: 'sending', at: now - 11 * 60_000 }, 'ana', now), true);
+  assert.equal(needsSending(doc, { stamp: 111, hubName: 'ana', status: 'failed', at: now - 60_000 }, 'ana', now), false);
+  assert.equal(needsSending(doc, { stamp: 111, hubName: 'ana', status: 'failed', at: now - 6 * 60_000 }, 'ana', now), true);
+  assert.equal(needsSending(doc, { stamp: 111, hubName: 'ana', status: 'skipped', at: now - 3_600_000 }, 'ana', now), false);
+  assert.equal(needsSending(doc, { stamp: 111, hubName: 'ana', status: 'skipped', at: now - 7 * 3_600_000 }, 'ana', now), true);
+  assert.equal(needsSending(doc, { stamp: 111, hubName: 'ana', status: 'refused', at: now - 99 * 3_600_000 }, 'ana', now), false, 'not retried until the document changes');
+});
+
+test('Hub documents: a document over the Hub\'s limits is recorded as not taken, and is not retried every hour', async () => {
+  const hub = await mockHub();
+  const orig = http.createServer(async (req, res) => {
+    for await (const _ of req);
+    res.statusCode = 413; res.setHeader('content-type', 'application/json'); res.end('{"error":"That document is longer than the Hub keeps."}');
+  });
+  await new Promise((r) => orig.listen(0, '127.0.0.1', r));
+  hub.close();
+  process.env.HUB_ORIGIN = `http://127.0.0.1:${orig.address().port}`;
+  process.env.CHAT_IMPORT_KEY = 'import-secret-123';
+  try {
+    const doc = await upload(member, projA.id, 'Huge Contract.pdf', [{ p: 1, text: 'Too much.' }], 'contract');
+    await new Promise((r) => setTimeout(r, 100));
+    const st = await sdsHistory().getJSON(`hubdoc/${doc.id}`);
+    assert.equal(st.status, 'refused');
+    assert.match((await call('GET', '/api/admin/hub-chats', { cookie: admin })).data.status.lastError, /Huge Contract/);
+    assert.ok((await call('GET', '/api/admin/hub-docs', { cookie: admin })).data.refused >= 1);
+    assert.equal(needsSending(doc, st, 'ana', Date.now() + 99 * 3_600_000), false);
+    await dropDocs(doc);
+  } finally {
+    delete process.env.HUB_ORIGIN;
+    delete process.env.CHAT_IMPORT_KEY;
+    orig.close();
+  }
+});
+
+test('Hub chats: the catch-up sends chats that never arrived or changed, and leaves the ones that are there', async () => {
+  const hub = await mockHub();
+  process.env.HUB_ORIGIN = hub.origin;
+  process.env.CHAT_IMPORT_KEY = 'import-secret-123';
+  try {
+    hub.status = 500; // the answer finishes while the Hub is down, so its copy is missing
+    const chat = (await call('POST', `/api/projects/${projA.id}/chats`, { cookie: member, body: {} })).data.chat;
+    await ask(chat.id, member, 'A question while the Hub is down.');
+    await new Promise((r) => setTimeout(r, 100));
+    hub.status = 200;
+    hub.calls.length = 0;
+    const r1 = await syncChats({ budgetMs: 5000 });
+    assert.ok(r1.sent >= 1);
+    assert.ok(hub.calls.some((c) => c.url === '/api/chat/import' && c.body.externalId === chat.id));
+    hub.calls.length = 0;
+    const r2 = await syncChats({ budgetMs: 5000 });
+    assert.equal(r2.sent, 0, 'it is there now');
+    assert.ok(!hub.calls.some((c) => c.body.externalId === chat.id));
+    // a new answer changes the chat, and the catch-up notices if that one is missed
+    hub.status = 500;
+    await ask(chat.id, member, 'Another while it is down.');
+    await new Promise((r) => setTimeout(r, 100));
+    hub.status = 200;
+    hub.calls.length = 0;
+    await syncChats({ budgetMs: 5000 });
+    const resent = hub.calls.find((c) => c.url === '/api/chat/import' && c.body.externalId === chat.id);
+    assert.ok(resent);
+    assert.equal(resent.body.messages.length >= 4, true);
+  } finally {
+    delete process.env.HUB_ORIGIN;
+    delete process.env.CHAT_IMPORT_KEY;
     hub.close();
   }
 });
